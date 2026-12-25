@@ -519,110 +519,136 @@ class UtilizationScoreCalculator:
             how="left",
             suffixes=("", "_team")
         )
-        
-        return merged
-    
-    def _calculate_team_totals_from_players(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Calculate team totals from aggregated player data.
 
-        team_snaps and team_rush_attempts are true team-level values already
-        present on `df` whenever it's sourced from
-        DatabaseManager.get_all_players_for_training() (player_weekly_stats.team_snaps
-        and the team_stats-joined team_rush_attempts respectively) -- both reflect
-        the whole team for that game, independent of which player rows happen to
-        be in `df` after upstream filtering (min_games, filter_to_eligible_players,
-        or a position-scoped query). Recomputing them from df's own rows would
-        (a) under-count whenever df isn't the complete roster for that game, and
-        (b) for snaps specifically, be wrong even with a complete roster: every
-        snap is one play that ~11 offensive players simultaneously share credit
-        for, so summing individual snap_count double/triple/N-counts the same
-        play instead of reconstructing the team's real play count. Previously
-        this function always recomputed both via groupby-sum and merged with no
-        `suffixes=`, so when a same-named column already existed on `df` (as it
-        always does in live serving/training), pandas silently split it into
-        `team_snaps_x`/`team_snaps_y`, and every per-position share formula's
-        `df.get("team_snaps", snap_count)` fallback then silently self-divided
-        (snap_share_pct = snap_count/snap_count = 100%) instead of erroring --
-        see GAPS.md, 2026-08-08. So: preserve any pre-existing team_snaps/
-        team_rush_attempts untouched, and only fall back to recomputing (using
-        max() for snap_count, not sum(), for the reason above) when truly absent.
+        # team_stats carries no targets, receptions or air yards, so the share
+        # denominators must still be built here. Returning straight after the
+        # merge (the old behaviour) left team_targets absent, and every share
+        # formula's `df.get("team_targets", targets)` fallback then divided each
+        # player's count by their own: target share was exactly 100% for every player
+        # with a target in the stored utilization_scores table, which
+        # nfl_data_loader and scripts/repopulate_utilization.py populate
+        # through this path and preseason_features.py reads.
+        return self._calculate_team_totals_from_players(merged)
+    
+    # Same-week team denominators for the share components. Each entry:
+    # (player column, output column, SQL column that already holds the
+    # full-roster same-week total, aggregation used when that column is absent).
+    #
+    # Named `sameweek_` on purpose. These are THIS-WEEK team outcomes: right
+    # for describing the week the score describes (every model feature built
+    # from the score applies shift(1) first), but a leak if one ever reached a
+    # model as a raw input. The prefix is hard-blocked in
+    # src/utils/leakage.is_leakage_feature, and it deliberately does NOT start
+    # with `team_rush_attempts` / `team_plays`, which FEATURE_AVAILABILITY
+    # classifies as week - 1.
+    SAMEWEEK_TEAM_TOTALS = (
+        ("targets", "sameweek_team_targets", "sum"),
+        ("receptions", "sameweek_team_receptions", "sum"),
+        ("rushing_attempts", "sameweek_team_rush_attempts", "sum"),
+        ("air_yards", "sameweek_team_air_yards", "sum"),
+    )
+
+    def _calculate_team_totals_from_players(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Attach same-week team totals used as share denominators.
+
+        Preference order for each total:
+          1. the `sameweek_team_*` column already on `df` -- emitted by
+             DatabaseManager.get_all_players_for_training() as a sum over ALL
+             of player_weekly_stats for that team-week, so it is immune to
+             whatever filtering (min_games, eligibility, position scoping) the
+             frame went through;
+          2. otherwise a groupby-sum over the rows in `df` (correct when `df`
+             is the full roster, an under-count when it is a filtered subset).
+        Where the SQL value is NULL for a row, the frame sum fills it.
+
+        Why not `team_rush_attempts` / `team_plays`: those come from the
+        `ts.week = pws.week - 1` team_stats join -- the PRIOR week's team
+        totals, which is right for model features and wrong for a same-week
+        share. Dividing this week's carries by last week's team carries put
+        RB rush share above 100% (cached data reached 385%) and at exactly 0
+        for every week-1 and post-bye row, where the prior-week join is NULL.
+        They are left untouched for the features that use them.
+
+        team_snaps is still preserved when present and otherwise rebuilt with
+        max() rather than sum(): a snap is one play shared by ~11 players, so
+        summing snap_count would N-count it (GAPS.md, 2026-08-08).
+
+        `team_targets` / `team_receptions` are kept as aliases of the
+        same-week totals for existing consumers (utilization.py WOPR, the
+        dashboard script). `sameweek_team_plays` = team pass attempts + team
+        rush attempts for the same week, the QB dropback-rate denominator.
         """
-        # Check which columns exist for grouping and aggregation
-        group_cols = []
-        for col in ["team", "season", "week"]:
-            if col in df.columns:
-                group_cols.append(col)
+        group_cols = [c for c in ["team", "season", "week"] if c in df.columns]
+        df = df.copy()
 
         if not group_cols:
-            # No grouping possible -- set team totals to NaN so that
-            # downstream share calculations produce NaN rather than
-            # the misleading 100% share that results from team == individual.
+            # No grouping possible -- leave the denominators NaN so that
+            # downstream share calculations produce NaN rather than the
+            # misleading 100% share that results from team == individual.
             import warnings
             warnings.warn(
                 "Cannot compute team totals: missing team/season/week columns. "
                 "Share-based utilization components will be NaN."
             )
-            df = df.copy()
-            for col in ["team_targets", "team_rush_attempts", "team_snaps"]:
+            for _, out_col, _ in self.SAMEWEEK_TEAM_TOTALS:
+                if out_col not in df.columns:
+                    df[out_col] = np.nan
+            for col in ["team_targets", "team_receptions", "sameweek_team_plays", "team_snaps"]:
                 if col not in df.columns:
                     df[col] = np.nan
             return df
 
-        # team_snaps/team_rush_attempts: preserve if already present (true
-        # team-level values, not a player-row sum -- see docstring). targets/
-        # receptions have no pre-existing source and are correctly summed
-        # (each target/reception is attributable to exactly one player, unlike
-        # a shared snap), subject to the same roster-completeness caveat.
-        preserve_if_present = {"team_snaps", "team_rush_attempts"}
-        col_mapping = {
-            "targets": "team_targets",
-            "receptions": "team_receptions",
-            "rushing_attempts": "team_rush_attempts",
-            "snap_count": "team_snaps",
-        }
-        fallback_agg = {
-            "snap_count": "max",
-            "rushing_attempts": "sum",
-            "targets": "sum",
-            "receptions": "sum",
-        }
-
-        # Build aggregation dict based on available columns
-        agg_dict = {}
-        for col, new_name in col_mapping.items():
-            if new_name in preserve_if_present and new_name in df.columns:
+        grouped = df.groupby(group_cols, sort=False)
+        for src_col, out_col, agg in self.SAMEWEEK_TEAM_TOTALS:
+            if src_col not in df.columns:
+                if out_col not in df.columns:
+                    df[out_col] = np.nan
                 continue
-            if col in df.columns:
-                agg_dict[col] = fallback_agg[col]
+            frame_total = grouped[src_col].transform(agg)
+            if out_col in df.columns:
+                df[out_col] = pd.to_numeric(df[out_col], errors="coerce").fillna(frame_total)
+            else:
+                df[out_col] = frame_total
 
-        if not agg_dict:
-            # Nothing to recompute -- all target columns already present.
-            return df
+        df["team_targets"] = df["sameweek_team_targets"]
+        df["team_receptions"] = df["sameweek_team_receptions"]
 
-        team_totals = df.groupby(group_cols).agg(agg_dict).reset_index()
+        if "sameweek_team_plays" in df.columns:
+            sql_plays = pd.to_numeric(df["sameweek_team_plays"], errors="coerce")
+        else:
+            sql_plays = pd.Series(np.nan, index=df.index)
+        if "passing_attempts" in df.columns:
+            frame_pass = grouped["passing_attempts"].transform("sum")
+        else:
+            frame_pass = pd.Series(0.0, index=df.index)
+        df["sameweek_team_plays"] = sql_plays.fillna(
+            frame_pass + df["sameweek_team_rush_attempts"].fillna(0)
+        )
 
-        # Rename columns
-        rename_dict = {col: col_mapping[col] for col in agg_dict.keys()}
-        team_totals = team_totals.rename(columns=rename_dict)
+        # team_snaps: preserve the true team-level value when present.
+        if "team_snaps" not in df.columns and "snap_count" in df.columns:
+            df["team_snaps"] = grouped["snap_count"].transform("max")
 
-        # Defense-in-depth: if a target column unexpectedly already exists
-        # despite the preserve-if-present check above (e.g. a future schema
-        # change), fail loudly via an obviously-wrong suffixed column that
-        # gets dropped-with-warning, instead of silently splitting into a
-        # same-looking column that downstream code can't find by name.
-        merged = df.merge(team_totals, on=group_cols, how="left",
-                           suffixes=("", "_recompute_collision"))
-        collision_cols = [c for c in merged.columns if c.endswith("_recompute_collision")]
-        if collision_cols:
-            import warnings
-            warnings.warn(
-                f"Unexpected team-total column collision: {collision_cols}; "
-                "dropping recomputed duplicates and keeping the pre-existing values."
-            )
-            merged = merged.drop(columns=collision_cols)
+        return df
 
-        return merged
-    
+    @staticmethod
+    def _air_yards_share_pct(df: pd.DataFrame) -> pd.Series:
+        """Player air yards as a % of same-week team air yards, in [0, 100].
+
+        There used to be no team air yards column at all, so the formula fell
+        back to `air_yards / air_yards`: 98% of 2024 WR rows read exactly 100%.
+        Negative air yards (screens behind the line) can push a raw share
+        outside [0, 100] or make the team total non-positive; those rows are
+        clipped, and a non-positive team total yields 0.
+        """
+        player = pd.to_numeric(df["air_yards"], errors="coerce")
+        team = pd.to_numeric(
+            df.get("sameweek_team_air_yards", pd.Series(np.nan, index=df.index)),
+            errors="coerce",
+        )
+        share = (player / team.where(team > 0) * 100).clip(0, 100)
+        return share.fillna(0.0)
+
     def _calculate_rb_utilization(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Calculate RB Utilization Score.
@@ -639,10 +665,13 @@ class UtilizationScoreCalculator:
         rushing_tds = df.get("rushing_tds", pd.Series(0, index=df.index))
         receiving_tds = df.get("receiving_tds", pd.Series(0, index=df.index))
         
+        # Same-week team totals from _calculate_team_totals_from_players.
+        # NOT team_rush_attempts, which is the prior week's (see there).
+        _nan = pd.Series(np.nan, index=df.index)
         team_snaps = df.get("team_snaps", snap_count)
-        team_rush = df.get("team_rush_attempts", rushing_attempts)
-        team_targets = df.get("team_targets", targets)
-        team_receptions = df.get("team_receptions", receptions)
+        team_rush = df.get("sameweek_team_rush_attempts", _nan)
+        team_targets = df.get("sameweek_team_targets", _nan)
+        team_receptions = df.get("sameweek_team_receptions", _nan)
         
         df["snap_share_pct"] = snap_share_pct(snap_count, team_snaps)
         df["rush_share_pct"] = safe_divide(rushing_attempts, team_rush) * 100
@@ -703,14 +732,12 @@ class UtilizationScoreCalculator:
         
         # Calculate component metrics
         df["target_share_pct"] = safe_divide(
-            df["targets"], df.get("team_targets", df["targets"])
+            df["targets"], df.get("sameweek_team_targets", pd.Series(np.nan, index=df.index))
         ) * 100
         
         # Air yards share (estimate from receiving yards if not available)
         if "air_yards" in df.columns:
-            df["air_yards_share_pct"] = safe_divide(
-                df["air_yards"], df.get("team_air_yards", df["air_yards"])
-            ) * 100
+            df["air_yards_share_pct"] = self._air_yards_share_pct(df)
         else:
             # Estimate from yards per target
             yards_per_target = safe_divide(df["receiving_yards"], df["targets"])
@@ -792,7 +819,7 @@ class UtilizationScoreCalculator:
         
         # Calculate component metrics
         df["target_share_pct"] = safe_divide(
-            df["targets"], df.get("team_targets", df["targets"])
+            df["targets"], df.get("sameweek_team_targets", pd.Series(np.nan, index=df.index))
         ) * 100
         
         df["snap_share_pct"] = snap_share_pct(
@@ -813,9 +840,7 @@ class UtilizationScoreCalculator:
         
         # Air yards share
         if "air_yards" in df.columns:
-            df["air_yards_share_pct"] = safe_divide(
-                df["air_yards"], df.get("team_air_yards", df["air_yards"])
-            ) * 100
+            df["air_yards_share_pct"] = self._air_yards_share_pct(df)
         else:
             yards_per_target = safe_divide(df["receiving_yards"], df["targets"])
             df["air_yards_share_pct"] = df["target_share_pct"] * (yards_per_target / 8)
@@ -864,7 +889,10 @@ class UtilizationScoreCalculator:
         
         # Calculate component metrics
         total_plays = df["passing_attempts"] + df["rushing_attempts"]
-        team_plays = df.get("team_plays", total_plays)
+        # Same-week team pass + rush attempts. NOT team_plays, which is the
+        # prior week's total from the week - 1 team_stats join: dividing by it
+        # put dropback rate above 100% and at 0 for week-1 / post-bye rows.
+        team_plays = df.get("sameweek_team_plays", pd.Series(np.nan, index=df.index))
         
         df["dropback_rate_pct"] = safe_divide(
             df["passing_attempts"], team_plays

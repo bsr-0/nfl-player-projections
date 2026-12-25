@@ -116,6 +116,12 @@ def is_leakage_feature(col: str, *, ban_utilization_score: bool = True) -> bool:
     if col_l == "utilization_score_raw":
         return True
 
+    # Same-week team totals (sameweek_team_targets, ...): denominators for the
+    # same-week utilization shares only. They include the player's own
+    # current-week stat line, so as a raw input they leak the target.
+    if col_l.startswith("sameweek_"):
+        return True
+
     if _TARGET_COL_RE.match(col_l):
         return True
 

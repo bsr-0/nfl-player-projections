@@ -2395,6 +2395,17 @@ class DatabaseManager:
                    ts.points_per_drive as team_points_per_drive,
                    ts.pace_sec_per_play as team_pace_sec_per_play,
                    ts.week as own_team_stats_week,
+                   -- SAME-week team totals, summed over every row of
+                   -- player_weekly_stats for the team-week (not the filtered
+                   -- frame). Used ONLY as denominators for the same-week
+                   -- utilization shares (src/features/utilization_score.py);
+                   -- the team_* columns above are the PRIOR week's and must
+                   -- stay that way for model features. The sameweek_ prefix
+                   -- is hard-blocked as a model input in
+                   -- src/utils/leakage.is_leakage_feature.
+                   sw.sameweek_team_targets, sw.sameweek_team_receptions,
+                   sw.sameweek_team_rush_attempts, sw.sameweek_team_air_yards,
+                   sw.sameweek_team_plays,
                    tds.fantasy_points_allowed_qb, tds.fantasy_points_allowed_rb,
                    tds.fantasy_points_allowed_wr, tds.fantasy_points_allowed_te,
                    tds.week as opp_defense_week,
@@ -2441,6 +2452,16 @@ class DatabaseManager:
             LEFT JOIN team_stats ts ON pws.team = ts.team
                 AND pws.season = ts.season AND ts.week = pws.week - 1
                 AND ts.week >= 1
+            LEFT JOIN (
+                SELECT team, season, week,
+                       SUM(targets) AS sameweek_team_targets,
+                       SUM(receptions) AS sameweek_team_receptions,
+                       SUM(rushing_attempts) AS sameweek_team_rush_attempts,
+                       SUM(air_yards) AS sameweek_team_air_yards,
+                       SUM(passing_attempts) + SUM(rushing_attempts) AS sameweek_team_plays
+                FROM player_weekly_stats
+                GROUP BY team, season, week
+            ) sw ON pws.team = sw.team AND pws.season = sw.season AND pws.week = sw.week
             LEFT JOIN team_defense_stats tds ON pws.opponent = tds.team
                 AND tds.season = pws.season AND tds.week = pws.week - 1
                 AND tds.week >= 1
