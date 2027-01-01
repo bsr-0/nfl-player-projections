@@ -932,25 +932,18 @@ class UtilizationScoreCalculator:
     # NOTE: safe_divide is imported from src.utils.helpers
     
     def _percentile_normalize(self, series: pd.Series, position: str = None, component_key: str = None) -> pd.Series:
-        """
-        Normalize a series to 0-100. If bounds were fitted (fit_percentile_bounds), use them to avoid leakage.
-        Otherwise use rank-based percentile within current data (legacy).
-        """
-        if series.isna().all() or len(series) == 0:
-            return series
-        # Auto-load persisted bounds if none in memory
+        """Scale with explicit training bounds, independent of the scoring batch."""
         self._ensure_bounds_loaded()
-        key = (position, component_key) if (position and component_key) else None
-        bounds = self.position_percentiles.get(key) if key else None
-        if bounds is not None and isinstance(bounds, (tuple, list)) and len(bounds) == 2:
-            lo, hi = bounds
-            if hi > lo:
-                return ((series - lo) / (hi - lo) * 100).clip(0, 100)
-            # Zero-width bounds: training data was constant (likely all zeros
-            # or missing data). Return neutral score; do NOT rank within
-            # current data — that leaks test-set information.
-            return pd.Series(50.0, index=series.index)
-        return series.rank(pct=True, na_option="bottom") * 100
+        key = (position, component_key)
+        bounds = self.position_percentiles.get(key)
+        if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+            raise ValueError(f"Missing fitted utilization bounds for {position}|{component_key}")
+        lo, hi = bounds
+        if not np.isfinite([lo, hi]).all() or hi < lo:
+            raise ValueError(f"Invalid utilization bounds for {position}|{component_key}")
+        if hi == lo:
+            return pd.Series(50.0, index=series.index).where(series.notna())
+        return ((series - lo) / (hi - lo) * 100).clip(0, 100)
 
     @staticmethod
     def _bounds_path() -> Path:
@@ -1010,83 +1003,27 @@ class UtilizationScoreCalculator:
             save_percentile_bounds(self.position_percentiles, self._bounds_path(), metadata=metadata)
 
     def _ensure_bounds_loaded(self) -> None:
-        """Auto-load persisted percentile bounds if none are in memory."""
-        bounds_path = self._bounds_path()
-        if not self.position_percentiles and bounds_path.exists():
-            self.position_percentiles = load_percentile_bounds(bounds_path)
-            # Warn about zero-width bounds so issues are visible in logs
-            for (pos, col), (lo, hi) in self.position_percentiles.items():
-                if lo == hi:
-                    logger.warning(
-                        "Loaded zero-width percentile bounds for %s|%s: "
-                        "lo=hi=%.4f. Neutral score (50.0) will be used.",
-                        pos, col, lo,
-                    )
-    
+        """Accept explicit bounds or the bounds bundled with this fitted model."""
+        if self.position_percentiles:
+            return
+        bounds = self.weights.get("__bounds__")
+        if not bounds:
+            raise ValueError(
+                "Missing fitted utilization bounds. Pass position_percentiles or "
+                "weights from fit_utilization_model(training_rows)."
+            )
+        self.position_percentiles = {_bounds_str_to_key(k): tuple(v) for k, v in bounds.items()}
+
     def get_utilization_tier(self, score: float, position: str) -> str:
-        """
-        Get the utilization tier description for a score.
-        
-        Returns tier like "Elite", "Strong", "Average", "Below Average", "Low"
-        """
-        if score >= 80:
-            return "Elite"
-        elif score >= 70:
-            return "Strong"
-        elif score >= 60:
-            return "Average"
-        elif score >= 50:
-            return "Below Average"
-        else:
-            return "Low"
-    
+        """Return the position tier fitted on training-season calibrated scores."""
+        from src.features.utilization_weight_optimizer import tier_for_score
+        return tier_for_score(self.weights, score, position)["tier"]
+
     def get_expected_ppg_range(self, score: float, position: str) -> Dict[str, float]:
-        """
-        Get expected PPG range based on utilization score and position.
-        
-        Based on historical data:
-        - RB 60-69: ~12.2 PPG
-        - RB 70-79: ~15.1 PPG
-        - RB 80+: ~18+ PPG
-        """
-        ppg_ranges = {
-            "RB": {
-                (0, 50): {"min": 3.0, "avg": 6.5, "max": 10.0},
-                (50, 60): {"min": 6.0, "avg": 9.5, "max": 13.0},
-                (60, 70): {"min": 9.0, "avg": 12.2, "max": 16.0},
-                (70, 80): {"min": 12.0, "avg": 15.1, "max": 20.0},
-                (80, 100): {"min": 15.0, "avg": 18.5, "max": 28.0},
-            },
-            "WR": {
-                (0, 50): {"min": 2.0, "avg": 5.0, "max": 9.0},
-                (50, 60): {"min": 5.0, "avg": 8.0, "max": 12.0},
-                (60, 70): {"min": 8.0, "avg": 11.0, "max": 15.0},
-                (70, 80): {"min": 11.0, "avg": 14.5, "max": 19.0},
-                (80, 100): {"min": 14.0, "avg": 18.0, "max": 26.0},
-            },
-            "TE": {
-                (0, 50): {"min": 1.5, "avg": 4.0, "max": 7.0},
-                (50, 60): {"min": 4.0, "avg": 6.5, "max": 10.0},
-                (60, 70): {"min": 6.0, "avg": 9.0, "max": 13.0},
-                (70, 80): {"min": 9.0, "avg": 12.0, "max": 17.0},
-                (80, 100): {"min": 12.0, "avg": 16.0, "max": 24.0},
-            },
-            "QB": {
-                (0, 50): {"min": 8.0, "avg": 12.0, "max": 16.0},
-                (50, 60): {"min": 12.0, "avg": 15.0, "max": 19.0},
-                (60, 70): {"min": 15.0, "avg": 18.0, "max": 23.0},
-                (70, 80): {"min": 18.0, "avg": 21.0, "max": 27.0},
-                (80, 100): {"min": 21.0, "avg": 25.0, "max": 35.0},
-            },
-        }
-        
-        position_ranges = ppg_ranges.get(position, ppg_ranges["RB"])
-        
-        for (low, high), ppg in position_ranges.items():
-            if low <= score < high:
-                return ppg
-        
-        return position_ranges[(80, 100)]  # Default to highest tier
+        """Training mean and central 80% interval of future four-game PPR per game."""
+        from src.features.utilization_weight_optimizer import tier_for_score
+        row = tier_for_score(self.weights, score, position)
+        return {key: row[key] for key in ("min", "avg", "max")}
 
 
 def calculate_utilization_scores(player_df: pd.DataFrame, 
