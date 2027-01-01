@@ -56,3 +56,33 @@
    Open .......... none
 
 ```
+
+## Utilization score
+
+Read the [original five-step plan and evaluation guide](scripts/eval_utilization.py)
+or run `python scripts/eval_utilization.py --help`. Check the
+[component spec](https://github.com/bsr-0/nfl-player-projections/blob/util/components/docs/utilization_components.md)
+before combining branches. The **reconstructed holdout** is a primary test.
+It scores real cached player-weeks. Missing nflverse weekly rows count toward
+team totals only. With the component registry it also uses real play-by-play
+and pass participation. Label the source. Never report performance from
+synthetic fixtures or missing data. Write “not evaluated” when real inputs
+are unavailable.
+
+**When evaluating utilization, actually run the commands from the repo root.**
+Tests and a printed command alone do not establish performance. Use a fresh JSON
+filename, check each exit code, then read the report.
+
+```sh
+python -m pytest -q scripts/eval_utilization.py
+python scripts/eval_utilization.py --db data/nfl_data.db --audit-report utilization-db.json
+python -m json.tool utilization-db.json
+```
+
+If SQLite is unavailable, record that fact. Run the reconstruction commands
+in the guide with all eight seasons of real inputs. Verify `component_schema`
+and `local_changes` before attributing results to a revision. Lead with
+`utilization_score_roll4` vs season-to-date PPG and player-clustered intervals.
+Report `database_checks`, both paired MAE differences and intervals, sample
+sizes and `decision.failures`. A successful run can still show no improvement.
+Both PPR horizons must pass the [documented rule](scripts/eval_utilization.py).

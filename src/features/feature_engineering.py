@@ -535,6 +535,64 @@ def _get_team_matchup_lookups(all_team_stats: pd.DataFrame, team_metrics: List[s
     return result
 
 
+def sameweek_team_totals(df: pd.DataFrame, db_path=None) -> pd.DataFrame:
+    """Join full-roster SQL totals in input order, including filtered and traded players.
+
+    Only the season range is restricted. Position is on players in the
+    production schema. A LEFT JOIN keeps unclassified players in team totals.
+    """
+    import sqlite3
+    from contextlib import closing
+    from config.settings import DB_PATH
+
+    keys = ["team", "season", "week"]
+    path = Path(db_path or DB_PATH)
+    if df.empty:
+        return pd.DataFrame(index=df.index)
+    if not path.is_file():
+        # DatabaseManager also emits these SQL sums. An offline slice can
+        # reuse them, but can never supply its own roster denominators.
+        names = [c for c in df if c.startswith("sameweek_team_")]
+        required = {"sameweek_team_targets", "sameweek_team_rush_attempts"}
+        if "air_yards" in df:
+            required.add("sameweek_team_air_yards")
+        if not required.issubset(names):
+            raise FileNotFoundError(f"Need full-roster player_weekly_stats or SQL totals: {path}")
+        return df[names]
+
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(player_weekly_stats)")}
+        sums = [
+            "SUM(w.targets) AS sameweek_team_targets",
+            "SUM(w.rushing_attempts) AS sameweek_team_rush_attempts",
+            "SUM(w.targets * w.targets) AS targets_squared",
+        ]
+        for stat in ("air_yards", "receptions", "redzone_targets", "rush_inside_5",
+                     "rush_inside_10", "goal_line_touches", "targets_15_plus"):
+            if stat in columns:
+                sums.append(f"SUM(w.{stat}) AS sameweek_team_{stat}")
+        if "passing_attempts" in columns:
+            sums.append("SUM(w.passing_attempts) + SUM(w.rushing_attempts) AS sameweek_team_plays")
+        join = ""
+        if "position" in columns or conn.execute("PRAGMA table_info(players)").fetchone():
+            pos = "w.position"
+            if "position" not in columns:
+                join = "LEFT JOIN players p ON p.player_id = w.player_id"
+                pos = "p.position"
+            for code in ("RB", "WR", "TE"):
+                sums.append(f"SUM(CASE WHEN {pos} = '{code}' THEN w.targets ELSE 0 END) AS {code.lower()}_targets")
+            carries = f"CASE WHEN {pos} = 'RB' THEN w.rushing_attempts ELSE 0 END"
+            sums.extend([f"SUM({carries}) AS rb_carries", f"MAX({carries}) AS lead_carries"])
+
+        totals = pd.read_sql_query(f"""
+            SELECT w.team, w.season, w.week, {", ".join(sums)}
+            FROM player_weekly_stats w {join}
+            WHERE w.season BETWEEN ? AND ?
+            GROUP BY w.team, w.season, w.week
+        """, conn, params=(int(df.season.min()), int(df.season.max())))
+    return df[keys].join(totals.set_index(keys), on=keys, validate="many_to_one").drop(columns=keys)
+
+
 class FeatureEngineer:
     """Feature engineering for NFL player performance prediction."""
 
@@ -2164,101 +2222,42 @@ class FeatureEngineer:
         # Season progress
         new_cols["season_week_pct"] = df["week"] / 18
 
-        # -----------------------------------------------------------
-        # Per-game position shares.  ``utilization_scores`` is empty
-        # in this environment (see CAUSAL_FEATURES audit 2026-04-24),
-        # so the ``*_pct`` columns were silently dropped.  Compute
-        # them here from raw stats in player_weekly_stats: team
-        # totals are derived per (team, season, week) groupby, then
-        # each player's share = their count / team's count.
-        #
-        # These shares are THIS-WEEK values and therefore leakage-
-        # prone as direct inputs.  The leakage-safe consumer is the
-        # ``{col}_roll3_mean`` variant produced by
-        # ``_create_causal_rolling_features`` / ``_create_rolling_features``,
-        # which applies shift(1).rolling(3).mean().
-        # -----------------------------------------------------------
-        if all(c in df.columns for c in ["team", "season", "week"]):
-            team_grp = df.groupby(["team", "season", "week"], sort=False)
-            if "targets" in df.columns:
-                new_cols["target_share_pct"] = (
-                    safe_divide(df["targets"], team_grp["targets"].transform("sum"))
-                    * 100
-                )
-            if "rushing_attempts" in df.columns:
-                new_cols["rush_share_pct"] = (
-                    safe_divide(
-                        df["rushing_attempts"],
-                        team_grp["rushing_attempts"].transform("sum"),
-                    ) * 100
-                )
-            if "air_yards" in df.columns:
-                new_cols["air_yards_share_pct"] = (
-                    safe_divide(df["air_yards"], team_grp["air_yards"].transform("sum"))
-                    * 100
-                )
-            if "redzone_targets" in df.columns:
+        # Week t shares are descriptive. Both rolling paths shift by one
+        # before aggregation. Keep the joined totals out of the matrix.
+        if {"team", "season", "week"} <= set(df):
+            totals = sameweek_team_totals(df)
+
+            def share(count, denominator):
+                total = totals[denominator]
+                return (count / total.where(total > 0) * 100).clip(0, 100).fillna(0.0)
+
+            for source, name, denominator in (
+                ("targets", "target_share_pct", "sameweek_team_targets"),
+                ("rushing_attempts", "rush_share_pct", "sameweek_team_rush_attempts"),
+                ("air_yards", "air_yards_share_pct", "sameweek_team_air_yards"),
+                ("rush_inside_5", "goal_line_carry_share_pct", "sameweek_team_rush_inside_5"),
+            ):
+                if source in df and denominator in totals:
+                    new_cols[name] = share(df[source], denominator)
+
+            if "redzone_targets" in df and "sameweek_team_redzone_targets" in totals:
+                # Same definition as the score. No team opportunity means
+                # unmeasured. A player with zero on a team with trips has 0%.
+                team = totals["sameweek_team_redzone_targets"]
                 new_cols["redzone_target_share_pct"] = (
-                    safe_divide(df["redzone_targets"], team_grp["redzone_targets"].transform("sum"))
-                    * 100
-                )
-            if "rush_inside_5" in df.columns:
-                new_cols["goal_line_carry_share_pct"] = (
-                    safe_divide(df["rush_inside_5"], team_grp["rush_inside_5"].transform("sum"))
-                    * 100
-                )
-            # GAPS.md §4.A: position-specific target allocation within team.
-            # A 65% team pass rate means different things for a spread vs.
-            # heavy-personnel team; these say WHO the targets go to.
-            if "targets" in df.columns and "position" in df.columns:
-                pos_target_sums = (
-                    df.groupby(["team", "season", "week", "position"])["targets"]
-                    .transform("sum")
-                )
-                team_target_totals = team_grp["targets"].transform("sum")
-                for pos_code, col_name in [
-                    ("RB", "team_rb_target_share"),
-                    ("WR", "team_wr_target_share"),
-                    ("TE", "team_te_target_share"),
-                ]:
-                    pos_mask = df["position"] == pos_code
-                    pos_sum_this_pos = pos_target_sums.where(pos_mask)
-                    # pos_target_sums is already scoped to each row's own
-                    # position group, so restrict to rows of pos_code and
-                    # broadcast that team-week's value to the whole team
-                    # (including non-pos_code rows) via a team-week map.
-                    per_team_week = (
-                        pos_sum_this_pos.groupby(
-                            [df["team"], df["season"], df["week"]]
-                        ).transform("max")  # single value per team-week, NaN elsewhere
-                    )
-                    new_cols[col_name] = safe_divide(per_team_week, team_target_totals) * 100
-
-                # Herfindahl index of target distribution (0-1): higher =
-                # concentrated on fewer players, lower = spread across many.
-                player_target_share = safe_divide(df["targets"], team_target_totals)
+                    df.redzone_targets.fillna(0) / team.where(team > 0) * 100
+                ).clip(0, 100)
+            if "targets_squared" in totals:
+                targets = totals["sameweek_team_targets"]
                 new_cols["team_target_concentration"] = (
-                    (player_target_share ** 2)
-                    .groupby([df["team"], df["season"], df["week"]])
-                    .transform("sum")
-                )
-
-            # Lead-back vs. committee: the top RB's share of the team's
-            # RB rushing attempts that week (100 = true bell-cow, ~50 = even
-            # committee split).
-            if "rushing_attempts" in df.columns and "position" in df.columns:
-                rb_mask = df["position"] == "RB"
-                rb_rush_sum = (
-                    df["rushing_attempts"].where(rb_mask)
-                    .groupby([df["team"], df["season"], df["week"]])
-                    .transform("sum")
-                )
-                rb_share = safe_divide(df["rushing_attempts"].where(rb_mask), rb_rush_sum)
-                new_cols["team_rb_lead_share"] = (
-                    (rb_share * 100)
-                    .groupby([df["team"], df["season"], df["week"]])
-                    .transform("max")
-                )
+                    totals["targets_squared"] / targets.where(targets > 0).pow(2)
+                ).clip(0, 1).fillna(0)
+            if "rb_targets" in totals:
+                for pos in ("rb", "wr", "te"):
+                    new_cols[f"team_{pos}_target_share"] = share(
+                        totals[f"{pos}_targets"], "sameweek_team_targets"
+                    )
+                new_cols["team_rb_lead_share"] = share(totals["lead_carries"], "rb_carries")
         if "snap_count" in df.columns and "team_snaps" in df.columns:
             # Recomputed here even though UtilizationScoreCalculator already
             # produced it -- and it OVERWRITES that value, so it must honour
@@ -2277,7 +2276,23 @@ class FeatureEngineer:
                 _ssp = _ssp.where(
                     pd.to_numeric(df["season"], errors="coerce") >= SNAP_DATA_START_SEASON
                 )
-            new_cols["snap_share_pct"] = _ssp
+            new_cols["snap_share_pct"] = _ssp.clip(0, 100)
+
+        # predict.py passes the published weights to the component calculator
+        # and then calls this method. Apply the matching PPG mapping before
+        # any lags or rolls, using the same normalized columns as the fit.
+        if "utilization_score" in df and "position" in df:
+            from config.settings import MODELS_DIR
+            from src.features.utilization_weight_optimizer import published_scores, with_rolling_score
+            calibrated = published_scores(df, Path(MODELS_DIR) / "utilization_weights.json")
+            if calibrated is not None:
+                new_cols["utilization_score"] = calibrated
+                if "utilization_score_roll4" in df:
+                    # Descriptive columns only. Never use these as predictors.
+                    weekly = df[["player_id", "season", "week"]].assign(utilization_score=calibrated)
+                    refreshed = with_rolling_score(weekly)
+                    for col in ("utilization_score_roll4", "utilization_score_roll4_games"):
+                        new_cols[col] = refreshed[col]
 
         df = df.assign(**new_cols)
         return df
@@ -2358,10 +2373,14 @@ class FeatureEngineer:
                     index=df.index,
                 )
         
-        if "utilization_score" in df.columns and "position" in df.columns:
-            pos_util_expanding_mean = df.groupby("position")["utilization_score"].transform(
-                lambda x: x.shift(1).expanding(min_periods=1).mean()
-            )
+        if {"utilization_score", "position", "season", "week"} <= set(df):
+            # Shifting one row within a position still sees teammates this
+            # week. Shift complete weeks, ordered independently of player IDs.
+            keys = ["position", "season", "week"]
+            weekly = df.groupby(keys, sort=True).utilization_score.agg(["sum", "count"])
+            prior = weekly.groupby(level=0).cumsum().groupby(level=0).shift(1)
+            mean = prior["sum"] / prior["count"].where(prior["count"] > 0)
+            pos_util_expanding_mean = df[keys].join(mean.rename("prior"), on=keys)["prior"]
             player_util_ewm = df.groupby("player_id")["utilization_score"].transform(
                 lambda x: x.shift(1).ewm(span=8, adjust=False).mean()
             )
@@ -4763,9 +4782,15 @@ class FeatureEngineer:
         else:
             is_outlier_injury = 0
 
-        # Assign both outlier flags at once
-        df = df.assign(is_statistical_outlier=outlier_mask.astype(int), is_outlier_injury=is_outlier_injury)
-        return df
+        # Both flags describe outcomes. Only the player's prior game can be
+        # known at prediction time, including when the outlier was a score.
+        flags = pd.DataFrame({"is_statistical_outlier": outlier_mask,
+                              "is_outlier_injury": is_outlier_injury}, index=df.index)
+        if "player_id" in df and has_temporal:
+            flags = flags.loc[sort_idx].groupby(df.player_id).shift(1, fill_value=0)
+        else:
+            flags[:] = 0
+        return df.assign(**flags.astype(int))
 
     def _check_missing_rate(self, df: pd.DataFrame, threshold_pct: float = 5.0) -> None:
         """
