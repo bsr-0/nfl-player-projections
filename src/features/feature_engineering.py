@@ -567,7 +567,8 @@ def sameweek_team_totals(df: pd.DataFrame, db_path=None) -> pd.DataFrame:
             "SUM(w.rushing_attempts) AS sameweek_team_rush_attempts",
             "SUM(w.targets * w.targets) AS targets_squared",
         ]
-        for stat in ("air_yards", "receptions", "redzone_targets", "rush_inside_5"):
+        for stat in ("air_yards", "receptions", "redzone_targets", "rush_inside_5",
+                     "rush_inside_10", "goal_line_touches", "targets_15_plus"):
             if stat in columns:
                 sums.append(f"SUM(w.{stat}) AS sameweek_team_{stat}")
         if "passing_attempts" in columns:
@@ -2234,12 +2235,18 @@ class FeatureEngineer:
                 ("targets", "target_share_pct", "sameweek_team_targets"),
                 ("rushing_attempts", "rush_share_pct", "sameweek_team_rush_attempts"),
                 ("air_yards", "air_yards_share_pct", "sameweek_team_air_yards"),
-                ("redzone_targets", "redzone_target_share_pct", "sameweek_team_redzone_targets"),
                 ("rush_inside_5", "goal_line_carry_share_pct", "sameweek_team_rush_inside_5"),
             ):
                 if source in df and denominator in totals:
                     new_cols[name] = share(df[source], denominator)
 
+            if "redzone_targets" in df and "sameweek_team_redzone_targets" in totals:
+                # Same definition as the score. No team opportunity means
+                # unmeasured. A player with zero on a team with trips has 0%.
+                team = totals["sameweek_team_redzone_targets"]
+                new_cols["redzone_target_share_pct"] = (
+                    df.redzone_targets.fillna(0) / team.where(team > 0) * 100
+                ).clip(0, 100)
             if "targets_squared" in totals:
                 targets = totals["sameweek_team_targets"]
                 new_cols["team_target_concentration"] = (
@@ -2276,10 +2283,16 @@ class FeatureEngineer:
         # any lags or rolls, using the same normalized columns as the fit.
         if "utilization_score" in df and "position" in df:
             from config.settings import MODELS_DIR
-            from src.features.utilization_weight_optimizer import published_scores
+            from src.features.utilization_weight_optimizer import published_scores, with_rolling_score
             calibrated = published_scores(df, Path(MODELS_DIR) / "utilization_weights.json")
             if calibrated is not None:
                 new_cols["utilization_score"] = calibrated
+                if "utilization_score_roll4" in df:
+                    # Descriptive columns only. Never use these as predictors.
+                    weekly = df[["player_id", "season", "week"]].assign(utilization_score=calibrated)
+                    refreshed = with_rolling_score(weekly)
+                    for col in ("utilization_score_roll4", "utilization_score_roll4_games"):
+                        new_cols[col] = refreshed[col]
 
         df = df.assign(**new_cols)
         return df
@@ -2360,10 +2373,14 @@ class FeatureEngineer:
                     index=df.index,
                 )
         
-        if "utilization_score" in df.columns and "position" in df.columns:
-            pos_util_expanding_mean = df.groupby("position")["utilization_score"].transform(
-                lambda x: x.shift(1).expanding(min_periods=1).mean()
-            )
+        if {"utilization_score", "position", "season", "week"} <= set(df):
+            # Shifting one row within a position still sees teammates this
+            # week. Shift complete weeks, ordered independently of player IDs.
+            keys = ["position", "season", "week"]
+            weekly = df.groupby(keys, sort=True).utilization_score.agg(["sum", "count"])
+            prior = weekly.groupby(level=0).cumsum().groupby(level=0).shift(1)
+            mean = prior["sum"] / prior["count"].where(prior["count"] > 0)
+            pos_util_expanding_mean = df[keys].join(mean.rename("prior"), on=keys)["prior"]
             player_util_ewm = df.groupby("player_id")["utilization_score"].transform(
                 lambda x: x.shift(1).ewm(span=8, adjust=False).mean()
             )
@@ -4765,9 +4782,15 @@ class FeatureEngineer:
         else:
             is_outlier_injury = 0
 
-        # Assign both outlier flags at once
-        df = df.assign(is_statistical_outlier=outlier_mask.astype(int), is_outlier_injury=is_outlier_injury)
-        return df
+        # Both flags describe outcomes. Only the player's prior game can be
+        # known at prediction time, including when the outlier was a score.
+        flags = pd.DataFrame({"is_statistical_outlier": outlier_mask,
+                              "is_outlier_injury": is_outlier_injury}, index=df.index)
+        if "player_id" in df and has_temporal:
+            flags = flags.loc[sort_idx].groupby(df.player_id).shift(1, fill_value=0)
+        else:
+            flags[:] = 0
+        return df.assign(**flags.astype(int))
 
     def _check_missing_rate(self, df: pd.DataFrame, threshold_pct: float = 5.0) -> None:
         """

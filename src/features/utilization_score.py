@@ -934,6 +934,9 @@ class UtilizationScoreCalculator:
     def _percentile_normalize(self, series: pd.Series, position: str = None, component_key: str = None) -> pd.Series:
         """Scale with explicit training bounds, independent of the scoring batch."""
         self._ensure_bounds_loaded()
+        if series.isna().all():
+            # An entirely unmeasured component contributes no weight.
+            return series.astype(float)
         key = (position, component_key)
         bounds = self.position_percentiles.get(key)
         if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
@@ -1008,19 +1011,29 @@ class UtilizationScoreCalculator:
             return
         bounds = self.weights.get("__bounds__")
         if not bounds:
+            # On the versioned scorer surface the more specific stale-file
+            # error. Even a current file must be supplied explicitly.
+            if "component_schema_hash" in globals() and self._bounds_path().is_file():
+                load_percentile_bounds(self._bounds_path())
             raise ValueError(
                 "Missing fitted utilization bounds. Pass position_percentiles or "
                 "weights from fit_utilization_model(training_rows)."
             )
+        from src.features.utilization_weight_optimizer import validate_schema
+        validate_schema(self.weights)
         self.position_percentiles = {_bounds_str_to_key(k): tuple(v) for k, v in bounds.items()}
 
     def get_utilization_tier(self, score: float, position: str) -> str:
         """Return the position tier fitted on training-season calibrated scores."""
+        if pd.isna(score):
+            return "N/A"
         from src.features.utilization_weight_optimizer import tier_for_score
         return tier_for_score(self.weights, score, position)["tier"]
 
-    def get_expected_ppg_range(self, score: float, position: str) -> Dict[str, float]:
+    def get_expected_ppg_range(self, score: float, position: str) -> Optional[Dict[str, float]]:
         """Training mean and central 80% interval of future four-game PPR per game."""
+        if pd.isna(score):
+            return None
         from src.features.utilization_weight_optimizer import tier_for_score
         row = tier_for_score(self.weights, score, position)
         return {key: row[key] for key in ("min", "avg", "max")}

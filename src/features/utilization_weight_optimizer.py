@@ -6,29 +6,35 @@ calculator weights for tier and PPG-range lookups. The lower-level
 fit_utilization_weights API still returns only position -> weights.
 """
 import json
+from pathlib import Path
 from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import nnls
+from scipy.optimize import least_squares, nnls
 from sklearn.isotonic import IsotonicRegression
 
 from config.settings import UTILIZATION_WEIGHTS
+from src.features import utilization_score as score_api
 from src.features.utilization_score import UtilizationScoreCalculator
 
 
-# Config supplies membership and order. Only historical spelling exceptions
-# belong here. New keys default to <key>_pct and <key>_norm.
-_RAW = {"high_value_touch": "high_value_touch_rate", "rush_attempt_share": "rush_share_pct",
-        "redzone_opportunity": "redzone_opp_pct"}
-_NORM = {"air_yards_share": "air_yards_norm", "route_participation": "route_part_norm",
-         "rush_attempt_share": "rush_share_norm", "redzone_opportunity": "redzone_opp_norm",
-         "dropback_rate": "dropback_norm"}
-# Public raw columns used by feature_preparation._fit_utilization_bounds.
-UTIL_COMPONENTS = {
-    pos: [_RAW.get(key, key + "_pct") for key in weights]
-    for pos, weights in UTILIZATION_WEIGHTS.items()
-}
+def _components():
+    """Use the scorer's registry. Support the denominator branch until integration."""
+    if hasattr(score_api, "UTILIZATION_COMPONENTS"):
+        return score_api.UTILIZATION_COMPONENTS
+    raw = {"high_value_touch": "high_value_touch_rate", "rush_attempt_share": "rush_share_pct",
+           "redzone_opportunity": "redzone_opp_pct"}
+    norm = {"air_yards_share": "air_yards_norm", "route_participation": "route_part_norm",
+            "rush_attempt_share": "rush_share_norm", "redzone_opportunity": "redzone_opp_norm",
+            "dropback_rate": "dropback_norm"}
+    return {pos: [(key, raw.get(key, key + "_pct"), norm.get(key, key + "_norm"))
+                  for key in weights] for pos, weights in UTILIZATION_WEIGHTS.items()}
+
+
+KEY_MAP = {pos: {raw: key for key, raw, _ in triples} for pos, triples in _components().items()}
+UTIL_COMPONENTS = {pos: list(keys) for pos, keys in KEY_MAP.items()}
+OPPORTUNITIES = ("redzone_targets", "rush_inside_10", "goal_line_touches", "targets_15_plus")
 
 CORE_COMPONENT_KEYS = {
     "RB": ("snap_share", "rush_share", "target_share", "redzone_share"),
@@ -40,18 +46,53 @@ MIN_CORE_WEIGHT = 0.03
 
 
 def _get_default_weights() -> Dict:
-    return {pos: weights.copy() for pos, weights in UTILIZATION_WEIGHTS.items()}
+    defaults = getattr(score_api, "DEFAULT_COMPONENT_WEIGHTS", {})
+    result = {}
+    for pos, triples in _components().items():
+        if pos == "QB" and not getattr(score_api, "QB_UTILIZATION_ENABLED", True):
+            continue
+        configured = {**defaults.get(pos, {}), **UTILIZATION_WEIGHTS.get(pos, {})}
+        result[pos] = {key: configured.get(key, 0.) for key, _, _ in triples}
+    return result
+
+
+def _eligible(train):
+    """Apply component availability before fitting bounds, weights or calibration."""
+    if "season" in train:
+        first = max(getattr(score_api, "COMPONENT_FIRST_SEASON", {}).values(), default=2016)
+        return train[train.season >= first]
+    if "utilization_component_coverage" in train:
+        return train[train.utilization_component_coverage.eq(1)]
+    raise ValueError("Fitting requires season or full utilization_component_coverage")
 
 
 def normalized_components(df, position):
     """Weight key -> actual column. Never substitute a raw percentage."""
-    columns = {}
-    for key in UTILIZATION_WEIGHTS[position]:
-        for col in (key + "_norm", _NORM.get(key)):
-            if col in df and df[col].notna().any():
-                columns[key] = col
-                break
-    return columns
+    return {key: norm for key, _, norm in _components()[position]
+            if norm in df and df[norm].notna().any()}
+
+
+def with_rolling_score(frame):
+    """Refresh the descriptive four-game mean after applying nonlinear calibration."""
+    out = frame.copy()
+    keys = ["player_id", "season", "week"]
+    ordered = out.sort_values(keys)
+    scores = ordered.groupby(keys[:2], sort=False).utilization_score
+    out["utilization_score_roll4"] = scores.transform(lambda x: x.rolling(4, min_periods=1).mean())
+    counts = scores.transform(lambda x: x.rolling(4, min_periods=1).count())
+    out["utilization_score_roll4_games"] = counts.where(ordered.utilization_score.notna())
+    return out
+
+
+def validate_schema(model):
+    """Reject bundles built for different definitions, even if column names match."""
+    if hasattr(score_api, "component_schema_hash"):
+        if model.get("__component_schema__") != score_api.component_schema_hash():
+            raise score_api.StaleUtilizationBoundsError(
+                "Stale utilization bounds in weight bundle. Refit on the current component schema."
+            )
+    elif "__component_schema__" in model:
+        raise ValueError("Utilization bounds require the corresponding component registry")
 
 
 def with_ppr_targets(df):
@@ -84,14 +125,25 @@ def _ppr_labels(df, target_col):
     return df, pd.DataFrame(labels).replace([np.inf, -np.inf], np.nan)
 
 
+def _weighted_mean(x, weights):
+    mass = np.isfinite(x) @ weights
+    return np.divide(np.nan_to_num(x) @ weights, mass, out=np.full(len(x), np.nan), where=mass > 0)
+
+
 def _fit(x, y, floor, alpha):
     """Equal horizon weight. Center for a free intercept (negative PPR is valid)."""
+    # For partial coverage, initialize with an observed-only row mean,
+    # then fit the actual weighted mean used in the scorer.
+    observed = np.isfinite(x).any(axis=1)
+    x, y = x[observed], y[observed]
+    missing = np.isnan(x)
+    initial = np.where(missing, np.nanmean(x, axis=1, keepdims=True), x)
     blocks, targets = [], []
     for label in y.T:
         valid = np.isfinite(label)
         if valid.sum() < 2:
             continue
-        features, points = x[valid], label[valid]
+        features, points = initial[valid], label[valid]
         scale = np.sqrt(len(points))
         blocks.append((features - features.mean(axis=0)) / scale)
         targets.append((points - points.mean()) / scale)
@@ -102,6 +154,25 @@ def _fit(x, y, floor, alpha):
                    np.concatenate([*targets, np.zeros(x.shape[1])]))
     if not coef.sum():
         return None
+    if missing.any():
+        def residuals(beta):
+            # Overall coefficient scale converts 0–100 to PPR. Center each
+            # horizon separately to remove its intercept, just as in NNLS.
+            prediction = _weighted_mean(x, beta) * beta.sum()
+            errors = [np.sqrt(alpha) * beta]
+            for target in y.T:
+                valid = np.isfinite(target)
+                if valid.sum() >= 2:
+                    delta = prediction[valid] - target[valid]
+                    errors.append((delta - delta.mean()) / np.sqrt(len(delta)))
+            return np.concatenate(errors)
+
+        fit = least_squares(residuals, coef, bounds=(0, np.inf))
+        if not fit.success:
+            raise ValueError("Utilization weight fit did not converge")
+        coef = np.where(fit.x < 1e-8, 0., fit.x)
+        if not coef.sum():
+            return None
     weights = coef / coef.sum()
     excess = np.maximum(weights - floor, 0)
     return floor + excess * ((1 - floor.sum()) / excess.sum())
@@ -118,9 +189,10 @@ def _choose_alpha(x, y, seasons, floor, default, folds=None):
             w = _fit(design[train], y[train], floor, alpha)
             if w is None:
                 continue
-            score = design @ w
+            score = _weighted_mean(design, w)
             for label in y.T:
-                a, b = train & np.isfinite(label), valid & np.isfinite(label)
+                measured = np.isfinite(label) & np.isfinite(score)
+                a, b = train & measured, valid & measured
                 if a.sum() < 2 or not b.any() or np.ptp(score[a]) == 0:
                     continue
                 slope, intercept = np.polyfit(score[a], label[a], 1)
@@ -131,17 +203,17 @@ def _choose_alpha(x, y, seasons, floor, default, folds=None):
 
 
 def _design(df, columns):
-    return df[list(columns.values())].fillna(0).clip(0, 100).to_numpy(dtype=float)
+    return df[list(columns.values())].clip(0, 100).to_numpy(dtype=float)
 
 
 def _fold_designs(df, pos, columns):
     """Refit the normalizer inside each split when fitting from weekly stats."""
     for season in sorted(df.season.unique())[1:]:
         calc = UtilizationScoreCalculator()
-        raw = [_RAW.get(k, k + "_pct") for k in columns]
+        raw = [col for key, col, _ in _components()[pos] if key in columns]
         calc.fit_percentile_bounds(df[df.season < season], pos, raw)
         yield season, np.column_stack([
-            calc._percentile_normalize(df[col], pos, col).fillna(0) for col in raw
+            calc._percentile_normalize(df[col], pos, col) for col in raw
         ])
 
 
@@ -159,7 +231,7 @@ def fit_utilization_weights(
     must supply season-bounded target_1w and/or complete target_4w sums.
     """
     result = _get_default_weights()
-    train, labels = _ppr_labels(train_data.reset_index(drop=True), target_col)
+    train, labels = _ppr_labels(_eligible(train_data).reset_index(drop=True), target_col)
     for pos, defaults in result.items():
         frame = train[train.position == pos]
         columns = normalized_components(frame, pos)
@@ -177,8 +249,6 @@ def fit_utilization_weights(
             selected = _choose_alpha(x, y, frame.season.to_numpy(), floor, alpha, folds)
         weights = _fit(x, y, floor, selected)
         if weights is not None:
-            # E.g. high_value_touch_rate currently has no stored _norm column
-            # in recalculate_utilization_with_weights. Don't spend mass on it.
             result[pos] = dict.fromkeys(defaults, 0.)
             result[pos].update(zip(columns, weights.tolist()))
     return result
@@ -195,6 +265,8 @@ class _TrainingCalculator(UtilizationScoreCalculator):
     """Explicit training pass. Fit each component when the calculator emits it."""
 
     def _percentile_normalize(self, series, position=None, component_key=None):
+        if series.isna().all():
+            return series.astype(float)
         self.fit_percentile_bounds(
             pd.DataFrame({"position": position, component_key: series}), position, [component_key]
         )
@@ -232,13 +304,15 @@ def tier_for_score(weights, score, position):
     table = weights.get("__calibration__", {}).get(position)
     if not table:
         raise ValueError(f"Missing fitted utilization calibration for {position}")
+    if "__bounds__" in weights:
+        validate_schema(weights)
     if not np.isfinite(score) or not 0 <= score <= 100:
         raise ValueError("Expected a utilization score in [0, 100]")
     return next(row for row in reversed(table["tiers"]) if score >= row["lower"])
 
 
 def _composite(frame, columns, weights):
-    return _design(frame, columns) @ np.array([weights[k] for k in columns])
+    return _weighted_mean(_design(frame, columns), np.array([weights[k] for k in columns]))
 
 
 def _require_team_totals(frame):
@@ -246,7 +320,9 @@ def _require_team_totals(frame):
     # filtered training or scoring slice reach it without its SQL sums.
     required = ["sameweek_team_targets", "sameweek_team_air_yards",
                 "sameweek_team_rush_attempts", "sameweek_team_receptions"]
-    if frame.position.eq("QB").any():
+    if hasattr(score_api, "UTILIZATION_COMPONENTS"):
+        required.extend("sameweek_team_" + stat for stat in OPPORTUNITIES if stat in frame)
+    if frame.position.eq("QB").any() and getattr(score_api, "QB_UTILIZATION_ENABLED", True):
         required.append("sameweek_team_plays")
     if not set(required) <= set(frame) or frame[required].isna().any().any():
         raise ValueError("Join full-roster SQL totals with sameweek_team_totals before scoring")
@@ -254,6 +330,8 @@ def _require_team_totals(frame):
 
 def fit_utilization_model(train):
     """Return a JSON-safe bundle for this split only. Never write serving files."""
+    train = _eligible(train)
+    train = train[train.position.isin(_get_default_weights())]
     _require_team_totals(train)
     calc = _TrainingCalculator()
     frame = calc.calculate_all_scores(train, pd.DataFrame())
@@ -262,6 +340,8 @@ def fit_utilization_model(train):
     model["__train_seasons__"] = sorted(map(int, frame.season.unique()))
     model["__bounds__"] = {"|".join(key): list(pair)
                            for key, pair in calc.position_percentiles.items()}
+    if hasattr(score_api, "component_schema_hash"):
+        model["__component_schema__"] = score_api.component_schema_hash()
     model["__calibration__"] = {}
     for pos, rows in frame.groupby("position"):
         columns = normalized_components(rows, pos)
@@ -271,17 +351,41 @@ def fit_utilization_model(train):
     return model
 
 
+def stage_utilization_model(model, directory):
+    """Stage a fresh matching pair for review, never overwrite a serving model."""
+    validate_schema(model)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    weights = directory / "utilization_weights.json"
+    bounds = directory / "utilization_percentile_bounds.json"
+    if bounds.exists() or weights.exists():
+        raise FileExistsError("Stage utilization artifacts in a fresh directory")
+    payload = json.dumps(model, indent=2, allow_nan=False)
+    calc = UtilizationScoreCalculator(weights=model)
+    calc._ensure_bounds_loaded()
+    score_api.save_percentile_bounds(calc.position_percentiles, bounds,
+                                     metadata={"train_seasons": model["__train_seasons__"]})
+    if score_api.load_percentile_bounds(bounds) != calc.position_percentiles:
+        raise ValueError("Utilization bounds changed during reload")
+    with weights.open("x") as f:
+        f.write(payload)
+    return weights
+
+
 def _calibrated_scores(frame, model, verify_composite=False):
     """Map normalized components to training-fitted expected PPG, then to 0–100."""
+    validate_schema(model)
     result = pd.Series(np.nan, index=frame.index)
     for pos, rows in frame.groupby("position"):
+        if pos == "QB" and not getattr(score_api, "QB_UTILIZATION_ENABLED", True):
+            continue
         table = model["__calibration__"][pos]
         raw = _composite(rows, table["columns"], model[pos])
         ppg = np.interp(raw, table["composite"], table["ppg"])
         scores = np.clip(ppg * 100 / table["ceiling"], 0, 100)
         if verify_composite:
             existing = rows.utilization_score.to_numpy()
-            if not (np.allclose(existing, raw) or np.allclose(existing, scores)):
+            if not (np.allclose(existing, raw, equal_nan=True) or np.allclose(existing, scores, equal_nan=True)):
                 raise ValueError(f"Published utilization model does not match {pos} input scores")
         result.loc[frame.position == pos] = scores
     return result
@@ -304,4 +408,7 @@ def score_utilization(weekly, model):
     calc = UtilizationScoreCalculator(weights=model)
     normalized = calc.calculate_all_scores(weekly, pd.DataFrame())
     normalized["utilization_score"] = _calibrated_scores(normalized, model)
+    # Only the registry scorer and its leakage guard own descriptive roll4.
+    if "utilization_score_roll4" in normalized:
+        return with_rolling_score(normalized)
     return normalized
