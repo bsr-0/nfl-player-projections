@@ -23,9 +23,20 @@ import pytest
 from src.features.utilization_score import UtilizationScoreCalculator
 from src.utils.leakage import is_leakage_feature
 
-# A dummy bounds entry keeps _ensure_bounds_loaded from reading the bounds file
-# in MODELS_DIR; these tests only check the raw *_pct components.
-_BOUNDS = {("ZZ", "unused"): (0.0, 1.0)}
+# These tests only check the raw *_pct components.
+def _open_bounds():
+    """Fixed bounds for every registry component. Scoring now refuses to run
+    without fitted bounds (no rank-within-batch fallback), so tests that only
+    check raw components supply these instead of fitting."""
+    from src.features.utilization_score import UTILIZATION_COMPONENTS
+    out = {}
+    for pos, comps in UTILIZATION_COMPONENTS.items():
+        for _, pct, _ in comps:
+            out[(pos, pct)] = (0.0, 30.0) if pct in ("target_volume", "carry_volume", "fantasy_points_term") else (0.0, 100.0)
+    return out
+
+
+_BOUNDS = _open_bounds()
 
 
 def _calc():

@@ -26,7 +26,6 @@ from src.features.utilization_score import (
     validate_snap_imputation_meta,
     apply_snap_imputation,
 )
-from src.features.utilization_weight_optimizer import fit_utilization_weights, UTIL_COMPONENTS
 from src.models.ensemble import ModelTrainer
 from src.data.lineage import (
     get_artifact_id,
@@ -498,10 +497,8 @@ def _prepare_training_data(
     fit_models=False is NOT side-effect-free. It skips fitting the sklearn
     ensembles, but utilization percentile bounds and weights are refit and
     WRITTEN TO MODELS_DIR unconditionally, before the fit_models check --
-    calculate_utilization_scores/recalculate_utilization_with_weights need
-    them in memory to produce the same features a real run would, and the
-    current implementation round-trips them through disk to get there
-    (save_percentile_bounds then load_percentile_bounds, a few lines below).
+    the fitted utilization bundle is written next to the models so serving
+    reads the same bounds, weights and calibration the run trained with.
     An offline/diagnostic caller that does not wrap this in
     src.utils.models_dir.redirect_models_dir WILL silently overwrite the live
     utilization_percentile_bounds.json / utilization_weights.json with a
@@ -587,69 +584,58 @@ def _prepare_training_data(
     except Exception as e:
         logger.warning("Season-long features skipped: %s", e)
 
-    # Utilization scores with train-only percentile bounds
-    team_df = pd.DataFrame()
-    util_calc = UtilizationScoreCalculator(weights=None)
+    # Utilization scores. One bundle is fitted on the training split only
+    # (utilization_weight_optimizer.fit_utilization_model: component bounds,
+    # weights fitted to future PPR on seasons with every component, and a
+    # per-position calibration to expected PPG) and applied unchanged to
+    # train, test and context with score_utilization. The old path scored
+    # before it had bounds, which the strict normalizer now refuses.
+    from src.features.utilization_weight_optimizer import (
+        fit_utilization_model, score_utilization,
+    )
     train_seasons_list = []
     if "season" in train_data.columns:
         train_seasons_list = sorted({int(s) for s in train_data["season"].dropna().unique()})
+    util_model = fit_utilization_model(train_data)
+    train_data = score_utilization(train_data, util_model)
+    test_data = score_utilization(test_data, util_model)
+    # Context gets exactly what test gets: the train-fitted bundle applied,
+    # never fitted on. It has to reach feature engineering with the same
+    # columns as train, or the rolling windows it exists to warm up would see
+    # NaN for every context row and be worse than no context at all.
+    has_ctx = context_data is not None and not context_data.empty
+    if has_ctx:
+        context_data = score_utilization(context_data, util_model)
+
+    # Raw (unnormalized) utilization scores for target derivation, from the
+    # share components only and the fitted weights, decoupled from the
+    # normalization parameters.
+    from src.features.utilization_score import compute_raw_utilization_score
+    train_data = compute_raw_utilization_score(train_data, weights=util_model)
+    test_data = compute_raw_utilization_score(test_data, weights=util_model)
+    if has_ctx:
+        context_data = compute_raw_utilization_score(context_data, weights=util_model)
+
+    # Horizon targets (season-bounded) — uses utilization_score_raw when available
+    train_data = _create_horizon_targets(train_data, n_weeks=TRAINING_HORIZONS)
+    test_data = _create_horizon_targets(test_data, n_weeks=TRAINING_HORIZONS)
+
+    # Persist the matching pair serving reads: the bundle (weights, bounds,
+    # calibration, component schema) and the bounds file with the same
+    # schema hash. Written under MODELS_DIR, which redirect_models_dir
+    # sandboxes for walk-forward folds.
+    bounds_path = MODELS_DIR / "utilization_percentile_bounds.json"
     bounds_meta = {
         "train_seasons": train_seasons_list,
         "min_season": min(train_seasons_list) if train_seasons_list else None,
         "max_season": max(train_seasons_list) if train_seasons_list else None,
         "created_at": datetime.now().isoformat(),
     }
-    train_data = util_calc.calculate_all_scores(train_data, team_df)
-    bounds_path = MODELS_DIR / "utilization_percentile_bounds.json"
-    _fit_utilization_bounds(util_calc, train_data, bounds_path, bounds_meta)
-    train_data = util_calc.calculate_all_scores(train_data, team_df)
-    loaded_bounds, loaded_meta = load_percentile_bounds(bounds_path, return_meta=True)
-    if not validate_percentile_bounds_meta(loaded_meta, train_seasons_list):
-        raise ValueError(
-            "Utilization percentile bounds metadata mismatch; "
-            "refusing to use bounds not fit on the current training seasons."
-        )
-    test_data = calculate_utilization_scores(test_data, team_df=team_df, weights=None, percentile_bounds=loaded_bounds)
-    # Context gets exactly what test gets: train-fitted bounds applied, never
-    # fitted on. It has to reach feature engineering with the same columns as
-    # train, or the rolling windows it exists to warm up would see NaN for
-    # every context row and be worse than no context at all.
-    has_ctx = context_data is not None and not context_data.empty
-    if has_ctx:
-        context_data = calculate_utilization_scores(
-            context_data, team_df=team_df, weights=None,
-            percentile_bounds=loaded_bounds)
-
-    # Compute raw (unnormalized) utilization scores for target derivation
-    # to decouple targets from percentile normalization parameters.
-    from src.features.utilization_score import compute_raw_utilization_score
-    train_data = compute_raw_utilization_score(train_data)
-    test_data = compute_raw_utilization_score(test_data)
-    if has_ctx:
-        context_data = compute_raw_utilization_score(context_data)
-
-    # Horizon targets (season-bounded) — uses utilization_score_raw when available
-    train_data = _create_horizon_targets(train_data, n_weeks=TRAINING_HORIZONS)
-    test_data = _create_horizon_targets(test_data, n_weeks=TRAINING_HORIZONS)
-
-    # Data-driven utilization weight optimization
-    util_weights = fit_utilization_weights(
-        train_data,
-        target_col="target_util_1w" if "target_util_1w" in train_data.columns else "target_1w",
-        tune_alpha_cv=True,
-    )
-    train_data = recalculate_utilization_with_weights(train_data, util_weights)
-    test_data = recalculate_utilization_with_weights(test_data, util_weights)
-    # Recompute raw scores with optimized weights and rebuild targets
-    train_data = compute_raw_utilization_score(train_data, weights=util_weights)
-    test_data = compute_raw_utilization_score(test_data, weights=util_weights)
-    train_data = _create_horizon_targets(train_data, n_weeks=TRAINING_HORIZONS)
-    test_data = _create_horizon_targets(test_data, n_weeks=TRAINING_HORIZONS)
-    if has_ctx:
-        context_data = recalculate_utilization_with_weights(context_data, util_weights)
-        context_data = compute_raw_utilization_score(context_data, weights=util_weights)
+    save_percentile_bounds(
+        {tuple(k.split("|", 1)): tuple(v) for k, v in util_model["__bounds__"].items()},
+        bounds_path, metadata=bounds_meta)
     with open(MODELS_DIR / "utilization_weights.json", "w") as f:
-        json.dump(util_weights, f, indent=2)
+        json.dump(util_model, f, indent=2, allow_nan=False)
 
     # Feature engineering. This is the step that owns the cold-start defect --
     # availability_3yr, fp_late6_vs_season and every rolling/lag window are

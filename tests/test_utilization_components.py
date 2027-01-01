@@ -24,8 +24,19 @@ from src.features.utilization_score import (
     recalculate_utilization_with_weights,
 )
 
-# A dummy bounds entry keeps _ensure_bounds_loaded from reading MODELS_DIR.
-_BOUNDS = {("ZZ", "unused"): (0.0, 1.0)}
+def _open_bounds():
+    """Fixed bounds for every registry component. Scoring now refuses to run
+    without fitted bounds (no rank-within-batch fallback), so tests that only
+    check raw components supply these instead of fitting."""
+    from src.features.utilization_score import UTILIZATION_COMPONENTS
+    out = {}
+    for pos, comps in UTILIZATION_COMPONENTS.items():
+        for _, pct, _ in comps:
+            out[(pos, pct)] = (0.0, 30.0) if pct in ("target_volume", "carry_volume", "fantasy_points_term") else (0.0, 100.0)
+    return out
+
+
+_BOUNDS = _open_bounds()
 
 
 def _calc(**kw):
@@ -420,9 +431,10 @@ def test_score_with_fitted_bounds():
                              fantasy_points=float(rng.uniform(0, 25))))
         return rows
 
+    # Raw components don't depend on bounds: score once with open bounds,
+    # fit on that training frame, then score the next week with the fit.
+    train = _calc().calculate_all_scores(pd.DataFrame(frame(1)), pd.DataFrame())
     calc = UtilizationScoreCalculator(weights=None, position_percentiles={})
-    calc._ensure_bounds_loaded = lambda: None
-    train = calc.calculate_all_scores(pd.DataFrame(frame(1)), pd.DataFrame())
     calc.fit_percentile_bounds(train, "WR", us.component_columns("WR"))
     assert ("WR", "route_participation_pct") in calc.position_percentiles
     test = calc.calculate_all_scores(pd.DataFrame(frame(2)), pd.DataFrame())
@@ -433,7 +445,7 @@ def test_score_with_fitted_bounds():
 
 
 def test_route_bounds_ignore_seasons_before_participation_exists():
-    calc = _calc()
+    calc = UtilizationScoreCalculator(weights=None, position_percentiles={})
     rows = [dict(position="WR", season=2012, route_participation_pct=0.0) for _ in range(30)]
     rows += [dict(position="WR", season=2020, route_participation_pct=float(v))
              for v in np.linspace(40, 100, 30)]

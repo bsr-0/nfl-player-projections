@@ -1,7 +1,9 @@
 """util_tier must be derived from a utilization index, not fantasy points.
 
-get_utilization_tier's thresholds are a 0-100 utilization score (>=80 Elite,
->=70 Strong, >=60 Average, >=50 Below Average, else Low). In component mode --
+get_utilization_tier maps a 0-100 utilization score to a tier using cutoffs
+fitted on training seasons (fit_utilization_model's __calibration__ table);
+the fixture below uses the old fixed cutoffs (>=80 Elite, >=70 Strong, >=60
+Average, >=50 Below Average, else Low) as that table. In component mode --
 production -- ensemble.py assigns the FANTASY POINT prediction to
 `predicted_utilization`, the same value as predicted_points. Tiering off that
 column graded weekly points against index thresholds, so every player came
@@ -13,9 +15,18 @@ import pytest
 from src.features.utilization_score import UtilizationScoreCalculator
 
 
+def _weights_with_tiers():
+    tiers = [dict(lower=lo, tier=name, min=0.0, avg=0.0, max=0.0) for lo, name in
+             ((0.0, "Low"), (50.0, "Below Average"), (60.0, "Average"),
+              (70.0, "Strong"), (80.0, "Elite"))]
+    return {"WR": {}, "__calibration__": {"WR": {"tiers": tiers}}}
+
+
 @pytest.fixture
 def calc():
-    return UtilizationScoreCalculator(weights=None)
+    pytest.importorskip("scipy")
+    pytest.importorskip("sklearn")
+    return UtilizationScoreCalculator(weights=_weights_with_tiers())
 
 
 def test_thresholds_are_a_0_100_index(calc):
@@ -37,7 +48,7 @@ def test_tier_uses_utilization_score_not_points():
     """Regression: the real case that exposed it. A player with utilization
     78.0 is Strong, even though his points prediction (47.7) would read Low."""
     from src.predict import NFLPredictor  # import guarded: no model load here
-    calc = UtilizationScoreCalculator(weights=None)
+    calc = UtilizationScoreCalculator(weights=_weights_with_tiers())
     row = {"utilization_score": 78.0, "predicted_points": 47.7,
            "predicted_utilization": 47.7, "position": "WR"}
     assert calc.get_utilization_tier(row["utilization_score"], row["position"]) == "Strong"

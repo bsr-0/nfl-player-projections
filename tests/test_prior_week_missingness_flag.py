@@ -34,11 +34,23 @@ from src.features.utilization_score import (
     missingness_preserved_cols,
 )
 
-# The committed production bounds were fit before the component rebuild and
-# now refuse to load (StaleUtilizationBoundsError) until a retrain. These
+# Scoring needs fitted bounds for every component (the committed production
+# file predates the component rebuild and is refused until a retrain). These
 # tests are about snap/prior-week missingness, not normalization, so they
-# pass a dummy bounds entry instead of auto-loading that file.
-_NO_FILE_BOUNDS = {("ZZ", "unused"): (0.0, 1.0)}
+# pass fixed bounds.
+def _open_bounds():
+    """Fixed bounds for every registry component. Scoring now refuses to run
+    without fitted bounds (no rank-within-batch fallback), so tests that only
+    check raw components supply these instead of fitting."""
+    from src.features.utilization_score import UTILIZATION_COMPONENTS
+    out = {}
+    for pos, comps in UTILIZATION_COMPONENTS.items():
+        for _, pct, _ in comps:
+            out[(pos, pct)] = (0.0, 30.0) if pct in ("target_volume", "carry_volume", "fantasy_points_term") else (0.0, 100.0)
+    return out
+
+
+_NO_FILE_BOUNDS = _open_bounds()
 
 
 @pytest.fixture(autouse=True)
