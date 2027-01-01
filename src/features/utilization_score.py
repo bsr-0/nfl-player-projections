@@ -4,17 +4,17 @@ Utilization Score Calculator for NFL Fantasy Football.
 The Utilization Score ranges from 0-100 and measures player opportunity/usage.
 Higher scores correlate with better fantasy production.
 
-Components (per requirements): snap share, target/touch share, red zone involvement,
-and high-value touch rate (rushes inside 10-yard line, targets 15+ air yards) when
-PBP-derived data is available. The high_value_touch component is weighted in
-UTILIZATION_WEIGHTS and computed by _add_high_value_touch_rate().
+Components follow Fantasy Life's method where the data allows: snap share,
+rush share, route participation (dropback participation as a proxy), target
+and air yards share, shares of team red zone and high-value opportunity, raw
+carries and targets next to the shares, and a small fantasy points term. The
+full list per position is UTILIZATION_COMPONENTS; docs/utilization_components.md
+describes every column. The score is a weighted mean of the components that
+are measured for a row, and utilization_score_roll4 is its rolling 4-game
+mean. QB scoring is off by default (QB_UTILIZATION_ENABLED).
 
-Position-specific benchmarks (PPR scoring):
-- RB 60-69: ~12.2 PPG, 70%+ finish as RB2/RB3
-- RB 70-79: ~15.1 PPG, strong RB2 upside
-- RB 80+: Elite usage, RB1 potential
-
-The methodology weights different opportunity metrics by position.
+The 0-100 scale is not yet calibrated to expected PPG (audit finding 7), so
+the PPG bands in get_expected_ppg_range are placeholders.
 """
 import logging
 import pandas as pd
@@ -400,44 +400,194 @@ def validate_percentile_bounds_meta(metadata: Dict, expected_train_seasons: Opti
     return set(seasons) == set(expected_train_seasons)
 
 
+# ---------------------------------------------------------------------------
+# Score components
+# ---------------------------------------------------------------------------
+# One registry drives the calculator, compute_raw_utilization_score and
+# recalculate_utilization_with_weights, and is what the weight optimizer
+# should read (docs/utilization_components.md lists every column).
+#
+# Each entry: (weight key, raw component column, normalized column).
+# Raw columns are shares in [0, 100] unless the name says volume/term.
+UTILIZATION_COMPONENTS = {
+    "RB": (
+        ("snap_share", "snap_share_pct", "snap_share_norm"),
+        ("rush_share", "rush_share_pct", "rush_share_norm"),
+        ("target_share", "target_share_pct", "target_share_norm"),
+        ("redzone_share", "redzone_share_pct", "redzone_share_norm"),
+        ("touch_share", "touch_share_pct", "touch_share_norm"),
+        ("high_value_touch", "high_value_touch_share_pct", "high_value_touch_norm"),
+        ("goal_line_share", "goal_line_share_pct", "goal_line_share_norm"),
+        ("carry_volume", "carry_volume", "carry_volume_norm"),
+        ("target_volume", "target_volume", "target_volume_norm"),
+        ("fantasy_points", "fantasy_points_term", "fantasy_points_norm"),
+    ),
+    "WR": (
+        ("target_share", "target_share_pct", "target_share_norm"),
+        ("air_yards_share", "air_yards_share_pct", "air_yards_norm"),
+        ("snap_share", "snap_share_pct", "snap_share_norm"),
+        ("redzone_targets", "redzone_targets_pct", "redzone_targets_norm"),
+        ("route_participation", "route_participation_pct", "route_part_norm"),
+        ("high_value_touch", "high_value_touch_share_pct", "high_value_touch_norm"),
+        ("target_volume", "target_volume", "target_volume_norm"),
+        ("fantasy_points", "fantasy_points_term", "fantasy_points_norm"),
+    ),
+    "TE": (
+        ("target_share", "target_share_pct", "target_share_norm"),
+        ("snap_share", "snap_share_pct", "snap_share_norm"),
+        ("redzone_targets", "redzone_targets_pct", "redzone_targets_norm"),
+        ("air_yards_share", "air_yards_share_pct", "air_yards_norm"),
+        ("route_participation", "route_participation_pct", "route_part_norm"),
+        ("high_value_touch", "high_value_touch_share_pct", "high_value_touch_norm"),
+        ("target_volume", "target_volume", "target_volume_norm"),
+        ("fantasy_points", "fantasy_points_term", "fantasy_points_norm"),
+    ),
+    # Legacy QB score, computed only when QB_UTILIZATION_ENABLED (see there).
+    "QB": (
+        ("dropback_rate", "dropback_rate_pct", "dropback_norm"),
+        ("rush_attempt_share", "rush_share_pct", "rush_share_norm"),
+        ("redzone_opportunity", "redzone_opp_pct", "redzone_opp_norm"),
+        ("play_volume", "play_volume_pct", "play_volume_norm"),
+    ),
+}
+
+# Weights for components that config.settings.UTILIZATION_WEIGHTS (and the
+# fitted data/models/utilization_weights.json) predate. A key present in the
+# supplied weights always wins. Fantasy Life blends raw volume with the shares
+# and gives fantasy PPG "some weight" without publishing numbers, so these are
+# small placeholders for the optimizer to refit, not fitted values.
+# goal_line_share is exposed for fitting but carries no default weight: the RB
+# red zone share already counts inside-10 carries.
+DEFAULT_COMPONENT_WEIGHTS = {
+    "RB": {"goal_line_share": 0.0, "carry_volume": 0.05, "target_volume": 0.05,
+           "fantasy_points": 0.05, "high_value_touch": 0.05},
+    "WR": {"route_participation": 0.05, "target_volume": 0.05, "fantasy_points": 0.05,
+           "high_value_touch": 0.05},
+    "TE": {"route_participation": 0.05, "target_volume": 0.05, "fantasy_points": 0.05,
+           "high_value_touch": 0.05},
+    "QB": {},
+}
+
+# Fantasy Life publishes no QB score: nothing it tested beat fantasy PPG.
+# The legacy QB score here (rushes / (rushes + 5), plays / 50, TDs x 12) has
+# no better basis. On 2024 player-weeks it edged PPG for next-week points
+# (R^2 0.145 vs 0.127) and lost to it over four games (0.067 vs 0.083), so it
+# is off by default. QB rows are still returned, with a NaN score. A
+# dropbacks + designed-rush-share replacement needs scramble flags, which no
+# cached player-week file carries.
+QB_UTILIZATION_ENABLED = False
+
+
+def component_columns(position: str) -> list:
+    """Raw component columns for a position, in registry order."""
+    return [pct for _, pct, _ in UTILIZATION_COMPONENTS.get(position, ())]
+
+
+def _team_share_pct(player: pd.Series, team: pd.Series) -> pd.Series:
+    """player / team * 100 in [0, 100]; NaN where the team total is missing
+    or zero (a team with no red zone trips has no red zone share to measure,
+    which is different from a player who measured 0%)."""
+    player = pd.to_numeric(player, errors="coerce")
+    team = pd.to_numeric(team, errors="coerce")
+    return (player / team.where(team > 0) * 100).clip(0, 100)
+
+
+_PARTICIPATION_READ_WARNED: set = set()
+
+
+def attach_pass_play_participation(df: pd.DataFrame, raw_dir: Optional[Path] = None) -> pd.DataFrame:
+    """Attach same-week `player_pass_plays` / `team_pass_plays` from the
+    cached data/raw/pbp_participation_{season}.parquet files.
+
+    Those files are built by pbp_stats_aggregator.get_pass_play_participation_from_pbp
+    from play-by-play `offense_players` on dropback plays. Only the cache is
+    read here: a missing or unreadable file leaves the columns NaN and the
+    route component drops out of the score for those rows. No-op when the
+    columns are already present or the frame has no player/season/week keys.
+    """
+    keys = ["player_id", "season", "week"]
+    if ("player_pass_plays" in df.columns and "team_pass_plays" in df.columns) \
+            or any(k not in df.columns for k in keys) or df.empty:
+        return df
+    if raw_dir is None:
+        try:
+            from config.settings import RAW_DATA_DIR as raw_dir
+        except Exception:
+            return df
+    parts = []
+    for season in pd.unique(df["season"].dropna()):
+        path = Path(raw_dir) / f"pbp_participation_{int(season)}.parquet"
+        if not path.exists():
+            continue
+        try:
+            part = pd.read_parquet(path, columns=keys + ["player_pass_plays", "team_pass_plays"])
+        except Exception as e:  # pyarrow missing, corrupt cache, ...
+            if str(path) not in _PARTICIPATION_READ_WARNED:
+                _PARTICIPATION_READ_WARNED.add(str(path))
+                logger.warning("Route proxy: could not read %s (%s); route "
+                               "participation is NaN for that season.", path, e)
+            continue
+        parts.append(part)
+    if not parts:
+        return df
+    part = pd.concat(parts, ignore_index=True)
+    # A player traded mid-week never appears twice, but a duplicate key would
+    # fan out the merge; collapse defensively.
+    part = part.groupby(keys, as_index=False)[["player_pass_plays", "team_pass_plays"]].sum()
+    part["player_id"] = part["player_id"].astype(str)
+    out = df.copy()
+    out["_pid_str"] = out["player_id"].astype(str)
+    out = out.merge(part.rename(columns={"player_id": "_pid_str"}),
+                    on=["_pid_str", "season", "week"], how="left")
+    return out.drop(columns="_pid_str")
+
+
 class UtilizationScoreCalculator:
     """Calculate Utilization Scores for NFL players by position."""
-    
-    def __init__(self, weights: Optional[Dict] = None, position_percentiles: Optional[Dict[Tuple[str, str], Tuple[float, float]]] = None):
+
+    def __init__(self, weights: Optional[Dict] = None,
+                 position_percentiles: Optional[Dict[Tuple[str, str], Tuple[float, float]]] = None,
+                 include_qb: Optional[bool] = None,
+                 attach_participation: bool = True):
         self.weights = weights if weights is not None else UTILIZATION_WEIGHTS
         self.position_percentiles = dict(position_percentiles) if position_percentiles is not None else {}
-    
-    def calculate_all_scores(self, player_df: pd.DataFrame, 
+        self.include_qb = QB_UTILIZATION_ENABLED if include_qb is None else bool(include_qb)
+        self.attach_participation = attach_participation
+
+    def calculate_all_scores(self, player_df: pd.DataFrame,
                              team_df: pd.DataFrame) -> pd.DataFrame:
         """
         Calculate utilization scores for all players.
-        
+
         Args:
             player_df: DataFrame with player weekly stats
             team_df: DataFrame with team weekly stats
-            
+
         Returns:
             DataFrame with utilization scores added
         """
         # Handle empty DataFrame
         if player_df.empty or "position" not in player_df.columns:
             return player_df
-        
+
+        if self.attach_participation:
+            player_df = attach_pass_play_participation(player_df)
+
         # Merge player and team data
         merged = self._merge_player_team_data(player_df, team_df)
 
-        # High-value touch rate (optional): requires goal-line rushes and/or deep targets.
-        # This is computed once here so RB/WR/TE can consume it if weights include it.
-        merged = self._add_high_value_touch_rate(merged)
-        
+        # Team-share inputs used by several positions (red zone, high-value
+        # touches, routes, raw volume).
+        merged = self._add_opportunity_shares(merged)
+
         # Calculate position-specific utilization scores
         result_dfs = []
-        
+
         for position in ["QB", "RB", "WR", "TE"]:
             pos_df = merged[merged["position"] == position].copy()
             if len(pos_df) == 0:
                 continue
-            
+
             if position == "RB":
                 pos_df = self._calculate_rb_utilization(pos_df)
             elif position == "WR":
@@ -445,22 +595,27 @@ class UtilizationScoreCalculator:
             elif position == "TE":
                 pos_df = self._calculate_te_utilization(pos_df)
             elif position == "QB":
-                pos_df = self._calculate_qb_utilization(pos_df)
-            
+                if self.include_qb:
+                    pos_df = self._calculate_qb_utilization(pos_df)
+                else:
+                    pos_df["utilization_score"] = np.nan
+
             result_dfs.append(pos_df)
-        
+
         if not result_dfs:
             return player_df
-        
+
         # Filter out empty DataFrames and ensure consistent dtypes before concat
         result_dfs = [df for df in result_dfs if not df.empty and len(df) > 0]
-        
+
         if not result_dfs:
             return player_df
-        
+
         # Concatenate with explicit handling to avoid FutureWarning
         result = pd.concat(result_dfs, ignore_index=True, sort=False)
-        
+
+        result = self._add_rolling_score_and_flags(result)
+
         # Add _missing indicators for rolling/lag columns before filling
         rolling_lag_cols = [c for c in result.columns
                             if ('_rolling_' in c or '_lag_' in c
@@ -469,50 +624,126 @@ class UtilizationScoreCalculator:
         for col in rolling_lag_cols:
             result[f'{col}_missing'] = result[col].isna().astype(np.int8)
 
-        # Fill any remaining NaN values in numeric columns, EXCEPT those whose
-        # NaN carries meaning. This method runs before feature engineering
-        # builds snap_share_pct_roll3_mean, so zeroing snap_share_pct here
-        # would erase the missingness before the rolling feature and its
-        # `known` indicator are derived from it -- the imputation artifact
-        # would then have nothing to fill and `known` would read 1.0
-        # everywhere. Caught by the end-to-end trace test; see
-        # tests/test_snap_missingness_end_to_end.py.
-        preserved = missingness_preserved_cols()
+        # Fill remaining NaN in numeric columns, EXCEPT those whose NaN
+        # carries meaning:
+        # - missingness_preserved_cols(): this method runs before feature
+        #   engineering builds snap_share_pct_roll3_mean, so zeroing
+        #   snap_share_pct here would erase the missingness before the
+        #   rolling feature and its `known` indicator are derived from it
+        #   (tests/test_snap_missingness_end_to_end.py).
+        # - the score's own components and the score: a share with no team
+        #   denominator, a route rate with no participation data or a QB with
+        #   the QB score off is unmeasured, not 0%. Zero-filling them turned
+        #   missing data into a measured zero (audit finding 13).
+        preserved = missingness_preserved_cols() | score_output_cols()
         numeric_cols = [c for c in result.select_dtypes(include=[np.number]).columns
                         if c not in preserved]
         result[numeric_cols] = result[numeric_cols].fillna(0)
-        
+
         return result
 
-    def _add_high_value_touch_rate(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Add high_value_touch_rate (0-100) when source columns are available."""
+    def _add_opportunity_shares(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Shares of same-week team opportunity, in [0, 100], plus raw volume.
+
+        Replaces the touchdown-based red zone proxies (TDs x 10 / 12 / 15 / 20
+        and redzone_targets / 3) and the per-touch high_value_touch_rate
+        (audit findings 5, 9, 10):
+
+        - redzone_target_share_pct: red zone targets / team red zone targets
+        - inside10_carry_share_pct: carries inside the 10 / team's
+        - goal_line_share_pct: goal-line touches / team goal-line touches
+        - high_value_touch_share_pct: share of team high-value touches.
+          RB: targets + inside-10 carries. WR/TE: red zone targets + targets
+          of 15+ air yards.
+        - route_participation_pct: see _route_participation_pct.
+        - target_volume / carry_volume: raw weekly counts, normalized like the
+          other components (Fantasy Life blends raw volume with shares).
+        - fantasy_points_term: the week's fantasy points, Fantasy Life's small
+          "offensive environment" term.
+
+        A share is NaN, not 0, when its inputs or its team total are missing.
+        """
         if df.empty:
             return df
         df = df.copy()
+        nan = pd.Series(np.nan, index=df.index)
 
-        rush_inside_10 = df.get("rush_inside_10", pd.Series(0, index=df.index)).fillna(0)
-        targets_15_plus = df.get("targets_15_plus", pd.Series(0, index=df.index)).fillna(0)
-        rush_att = df.get("rushing_attempts", pd.Series(0, index=df.index)).fillna(0)
-        targets = df.get("targets", pd.Series(0, index=df.index)).fillna(0)
+        def col(name, fill=True):
+            # A count column that exists but is NaN for a row means the
+            # player had none of it that week (the team totals already skip
+            # NaN); a column that does not exist at all stays NaN, so its
+            # share is unmeasured rather than 0.
+            if name not in df.columns:
+                return nan
+            v = pd.to_numeric(df[name], errors="coerce")
+            return v.fillna(0.0) if fill else v
 
-        denom = (rush_att + targets).replace(0, np.nan)
-        rate = safe_divide((rush_inside_10 + targets_15_plus), denom) * 100
-        df["high_value_touch_rate"] = rate.replace([np.inf, -np.inf], 0).fillna(0).clip(0, 100)
+        rzt, i10, glt, t15 = (col("redzone_targets"), col("rush_inside_10"),
+                              col("goal_line_touches"), col("targets_15_plus"))
+        tm_rzt = col("sameweek_team_redzone_targets", fill=False)
+        tm_i10 = col("sameweek_team_rush_inside_10", fill=False)
+        tm_glt = col("sameweek_team_goal_line_touches", fill=False)
+        tm_t15 = col("sameweek_team_targets_15_plus", fill=False)
+        targets, tm_targets = col("targets"), col("sameweek_team_targets", fill=False)
+
+        df["redzone_target_share_pct"] = _team_share_pct(rzt, tm_rzt)
+        df["inside10_carry_share_pct"] = _team_share_pct(i10, tm_i10)
+        df["goal_line_share_pct"] = _team_share_pct(glt, tm_glt)
+
+        pos = df["position"] if "position" in df.columns else pd.Series("", index=df.index)
+        rb_hvt = _team_share_pct(targets + i10, tm_targets + tm_i10)
+        rec_hvt = _team_share_pct(rzt + t15, tm_rzt + tm_t15)
+        df["high_value_touch_share_pct"] = np.where(pos == "RB", rb_hvt, rec_hvt)
+        df.loc[~pos.isin(["RB", "WR", "TE"]), "high_value_touch_share_pct"] = np.nan
+
+        df["route_participation_pct"] = self._route_participation_pct(df)
+
+        df["target_volume"] = targets
+        df["carry_volume"] = col("rushing_attempts")
+        df["fantasy_points_term"] = col("fantasy_points", fill=False)
         return df
-    
-    def _merge_player_team_data(self, player_df: pd.DataFrame, 
+
+    @staticmethod
+    def _route_participation_pct(df: pd.DataFrame) -> pd.Series:
+        """Route participation proxy, in [0, 100], for the same week.
+
+        Preference order:
+          1. routes_run / team_routes (true routes; no loader fills these yet)
+          2. player_pass_plays / team_pass_plays: dropbacks the player was on
+             the field for, from data/raw/pbp_participation_* (see
+             attach_pass_play_participation). Play-by-play cannot separate a
+             route from a pass-block on plays without a target, so for TEs
+             this is an upper bound on routes.
+          3. pass_play_participation_pct / pbp_pass_play_participation_pct
+             (the same rate as a 0-1 fraction).
+        Otherwise NaN. The old fallback, snap share x 0.8, invented a route
+        rate that topped out at exactly 80 (audit finding 8); the old use of
+        the prior-three-week roll mixed earlier weeks into a same-week score.
+        """
+        nan = pd.Series(np.nan, index=df.index)
+        out = nan.copy()
+        if "routes_run" in df.columns and "team_routes" in df.columns:
+            out = _team_share_pct(df["routes_run"], df["team_routes"])
+        if "player_pass_plays" in df.columns and "team_pass_plays" in df.columns:
+            out = out.fillna(_team_share_pct(df["player_pass_plays"], df["team_pass_plays"]))
+        for frac_col in ("pass_play_participation_pct", "pbp_pass_play_participation_pct"):
+            if frac_col in df.columns:
+                out = out.fillna((pd.to_numeric(df[frac_col], errors="coerce") * 100).clip(0, 100))
+        return out
+
+    def _merge_player_team_data(self, player_df: pd.DataFrame,
                                  team_df: pd.DataFrame) -> pd.DataFrame:
         """Merge player stats with team totals for share calculations."""
         # Ensure we have the necessary team columns
-        team_cols = ["team", "season", "week", "pass_attempts", "rush_attempts", 
+        team_cols = ["team", "season", "week", "pass_attempts", "rush_attempts",
                      "total_plays", "redzone_attempts"]
-        
+
         available_cols = [c for c in team_cols if c in team_df.columns]
-        
+
         if len(available_cols) < 3:
             # If team data is minimal, calculate from player data
             return self._calculate_team_totals_from_players(player_df)
-        
+
         merged = player_df.merge(
             team_df[available_cols],
             on=["team", "season", "week"],
@@ -529,10 +760,10 @@ class UtilizationScoreCalculator:
         # nfl_data_loader and scripts/repopulate_utilization.py populate
         # through this path and preseason_features.py reads.
         return self._calculate_team_totals_from_players(merged)
-    
+
     # Same-week team denominators for the share components. Each entry:
-    # (player column, output column, SQL column that already holds the
-    # full-roster same-week total, aggregation used when that column is absent).
+    # (player column, output column, aggregation used when the SQL column is
+    # absent).
     #
     # Named `sameweek_` on purpose. These are THIS-WEEK team outcomes: right
     # for describing the week the score describes (every model feature built
@@ -541,11 +772,20 @@ class UtilizationScoreCalculator:
     # src/utils/leakage.is_leakage_feature, and it deliberately does NOT start
     # with `team_rush_attempts` / `team_plays`, which FEATURE_AVAILABILITY
     # classifies as week - 1.
+    #
+    # The last four have no SQL column yet (get_all_players_for_training emits
+    # only the first four plus sameweek_team_plays), so they come from the
+    # frame sum, which under-counts on a filtered frame. See
+    # docs/utilization_components.md.
     SAMEWEEK_TEAM_TOTALS = (
         ("targets", "sameweek_team_targets", "sum"),
         ("receptions", "sameweek_team_receptions", "sum"),
         ("rushing_attempts", "sameweek_team_rush_attempts", "sum"),
         ("air_yards", "sameweek_team_air_yards", "sum"),
+        ("redzone_targets", "sameweek_team_redzone_targets", "sum"),
+        ("rush_inside_10", "sameweek_team_rush_inside_10", "sum"),
+        ("goal_line_touches", "sameweek_team_goal_line_touches", "sum"),
+        ("targets_15_plus", "sameweek_team_targets_15_plus", "sum"),
     )
 
     def _calculate_team_totals_from_players(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -649,22 +889,57 @@ class UtilizationScoreCalculator:
         share = (player / team.where(team > 0) * 100).clip(0, 100)
         return share.fillna(0.0)
 
+    def _resolve_weights(self, position: str) -> Dict[str, float]:
+        """Supplied weights, with DEFAULT_COMPONENT_WEIGHTS for keys they lack."""
+        supplied = dict(self.weights.get(position, {}) or {})
+        merged = dict(DEFAULT_COMPONENT_WEIGHTS.get(position, {}))
+        merged.update(supplied)
+        return merged
+
+    def _score_from_components(self, df: pd.DataFrame, position: str) -> pd.DataFrame:
+        """Normalize every registry component and combine them.
+
+        The score is the weighted mean of the components that are measured
+        for the row: a missing component (no red zone trips for the team, no
+        participation data) drops out and the remaining weights are
+        rescaled, instead of scoring as 0. With every component present this
+        equals the old weighted sum, since the configured weights sum to 1.
+        """
+        weights = self._resolve_weights(position)
+        num = pd.Series(0.0, index=df.index)
+        den = pd.Series(0.0, index=df.index)
+        for key, pct_col, norm_col in UTILIZATION_COMPONENTS[position]:
+            if pct_col not in df.columns:
+                continue
+            raw = pd.to_numeric(df[pct_col], errors="coerce")
+            norm = self._percentile_normalize(raw, position=position, component_key=pct_col)
+            # The rank fallback ranks NaN at the top (na_option="bottom"
+            # gives it the highest rank); an unmeasured component must stay
+            # unmeasured.
+            norm = pd.Series(norm, index=df.index).where(raw.notna())
+            df[norm_col] = norm
+            w = float(weights.get(key, 0.0) or 0.0)
+            if w <= 0:
+                continue
+            present = norm.notna()
+            num = num + norm.fillna(0.0) * w
+            den = den + present.astype(float) * w
+        df["utilization_score"] = (num / den.where(den > 0)).clip(0, 100)
+        return df
+
     def _calculate_rb_utilization(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Calculate RB Utilization Score.
-        
-        Components (Fantasy Life aligned: snap share, targets, touches):
-        - Snap share, rush share, target share, red zone share, touch share (carries + receptions) / team touches.
+
+        Components: snap share, rush share, target share, red zone share,
+        touch share, high-value touch share, goal-line share, raw carries and
+        targets, and a small fantasy points term (UTILIZATION_COMPONENTS).
         """
-        weights = self.weights["RB"]
-        
         snap_count = df.get("snap_count", pd.Series(0, index=df.index))
         rushing_attempts = df.get("rushing_attempts", pd.Series(0, index=df.index))
         targets = df.get("targets", pd.Series(0, index=df.index))
         receptions = df.get("receptions", pd.Series(0, index=df.index))
-        rushing_tds = df.get("rushing_tds", pd.Series(0, index=df.index))
-        receiving_tds = df.get("receiving_tds", pd.Series(0, index=df.index))
-        
+
         # Same-week team totals from _calculate_team_totals_from_players.
         # NOT team_rush_attempts, which is the prior week's (see there).
         _nan = pd.Series(np.nan, index=df.index)
@@ -672,263 +947,187 @@ class UtilizationScoreCalculator:
         team_rush = df.get("sameweek_team_rush_attempts", _nan)
         team_targets = df.get("sameweek_team_targets", _nan)
         team_receptions = df.get("sameweek_team_receptions", _nan)
-        
+
         df["snap_share_pct"] = snap_share_pct(snap_count, team_snaps)
         df["rush_share_pct"] = safe_divide(rushing_attempts, team_rush) * 100
         df["target_share_pct"] = safe_divide(targets, team_targets) * 100
-        
-        if "redzone_attempts" in df.columns:
-            df["redzone_share_pct"] = safe_divide(
-                df.get("redzone_touches", rushing_tds + receiving_tds),
-                df["redzone_attempts"]
-            ) * 100
+
+        # Red zone share: the player's share of the team's red zone
+        # opportunities, carries inside the 10 plus red zone targets. It used
+        # to be (rushing TDs + receiving TDs) x 10 whenever `redzone_attempts`
+        # was absent, which it always was: a touchdown count, not an
+        # opportunity share (audit finding 5).
+        rz_parts = [(p, t) for p, t in (("rush_inside_10", "sameweek_team_rush_inside_10"),
+                                        ("redzone_targets", "sameweek_team_redzone_targets"))
+                    if p in df.columns and t in df.columns]
+        if rz_parts:
+            player_rz = sum(pd.to_numeric(df[p], errors="coerce").fillna(0.0) for p, _ in rz_parts)
+            team_rz = sum(pd.to_numeric(df[t], errors="coerce") for _, t in rz_parts)
+            df["redzone_share_pct"] = _team_share_pct(player_rz, team_rz)
         else:
-            df["redzone_share_pct"] = ((rushing_tds + receiving_tds) * 10).clip(0, 100)
-        
+            df["redzone_share_pct"] = np.nan
+
         # Touch share (Fantasy Life): (carries + receptions) / team touches
         player_touches = rushing_attempts + receptions
         team_touches = team_rush + team_receptions
         df["touch_share_pct"] = safe_divide(player_touches, team_touches) * 100
-        
-        df["snap_share_norm"] = self._percentile_normalize(df["snap_share_pct"], position="RB", component_key="snap_share_pct")
-        df["rush_share_norm"] = self._percentile_normalize(df["rush_share_pct"], position="RB", component_key="rush_share_pct")
-        df["target_share_norm"] = self._percentile_normalize(df["target_share_pct"], position="RB", component_key="target_share_pct")
-        df["redzone_share_norm"] = self._percentile_normalize(df["redzone_share_pct"], position="RB", component_key="redzone_share_pct")
-        df["touch_share_norm"] = self._percentile_normalize(df["touch_share_pct"], position="RB", component_key="touch_share_pct")
-        
-        w = weights
-        score = (
-            df["snap_share_norm"] * w.get("snap_share", 0.20) +
-            df["rush_share_norm"] * w.get("rush_share", 0.25) +
-            df["target_share_norm"] * w.get("target_share", 0.20) +
-            df["redzone_share_norm"] * w.get("redzone_share", 0.20) +
-            df["touch_share_norm"] * w.get("touch_share", 0.15)
-        )
-        # Optional: high-value touch (rushes inside 10, targets 15+ air yards) when data and weight available
-        if w.get("high_value_touch", 0) > 0 and "high_value_touch_rate" in df.columns:
-            hv_norm = self._percentile_normalize(df["high_value_touch_rate"], position="RB", component_key="high_value_touch_rate")
-            score = score + hv_norm * w["high_value_touch"]
-        df["utilization_score"] = score.clip(0, 100)
-        
+
+        df = self._score_from_components(df, "RB")
+
         df["util_snap_share"] = df["snap_share_pct"]
         df["util_rush_share"] = df["rush_share_pct"]
         df["util_target_share"] = df["target_share_pct"]
         df["util_redzone_share"] = df["redzone_share_pct"]
-        
+
         return df
-    
-    def _calculate_wr_utilization(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Calculate WR Utilization Score.
-        
-        Components:
-        - Target share (30%): % of team targets
-        - Air yards share (25%): % of team air yards
-        - Snap share (15%): % of team offensive snaps
-        - Red zone targets (20%): Red zone target involvement
-        - Route participation (10%): Routes run / team pass plays
-        """
-        weights = self.weights["WR"]
-        
-        # Calculate component metrics
+
+    def _receiver_shares(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Target, air yards, snap and red zone target shares for WR and TE."""
         df["target_share_pct"] = safe_divide(
             df["targets"], df.get("sameweek_team_targets", pd.Series(np.nan, index=df.index))
         ) * 100
-        
-        # Air yards share (estimate from receiving yards if not available)
+
         if "air_yards" in df.columns:
             df["air_yards_share_pct"] = self._air_yards_share_pct(df)
         else:
-            # Estimate from yards per target
-            yards_per_target = safe_divide(df["receiving_yards"], df["targets"])
-            df["air_yards_share_pct"] = df["target_share_pct"] * (yards_per_target / 10)
-        
+            # Without air yards there is nothing to measure; the old
+            # estimate scaled target share by yards per target.
+            df["air_yards_share_pct"] = np.nan
+
         df["snap_share_pct"] = snap_share_pct(
             df["snap_count"], df.get("team_snaps", df["snap_count"])
         )
-        
-        # Red zone targets: use PBP-derived data when available, else TD-based proxy
-        if "redzone_targets" in df.columns and "team_redzone_targets" in df.columns:
-            df["redzone_targets_pct"] = safe_divide(
-                df["redzone_targets"], df["team_redzone_targets"]
-            ).clip(0, 1) * 100
-        elif "redzone_targets" in df.columns:
-            # Normalize against a reasonable max (e.g., 3 RZ targets/game is high for WR)
-            df["redzone_targets_pct"] = (df["redzone_targets"] / 3.0 * 100).clip(0, 100)
-        else:
-            # Fallback: TD-based proxy (documented limitation)
-            df["redzone_targets_pct"] = (df["receiving_tds"] * 15).clip(0, 100)
-        
-        # Route participation: use actual routes when available (Fantasy Life,
-        # never populated by any current loader -- see GAPS.md §11.1.C/D),
-        # else the PBP-derived pass-play participation rate when available
-        # (real data, but NOT true route participation -- can't separate
-        # route-runners from in-line pass-blockers on the same play; see
-        # get_pass_play_participation_from_pbp docstring), else the flat
-        # snap-share proxy.
-        if "routes_run" in df.columns and "team_routes" in df.columns:
-            df["route_participation_pct"] = safe_divide(df["routes_run"], df["team_routes"]) * 100
-        elif "routes_run" in df.columns and "team_snaps" in df.columns:
-            df["route_participation_pct"] = safe_divide(df["routes_run"], df["team_snaps"]) * 100
-        elif "pbp_pass_play_participation_pct_roll3_mean" in df.columns:
-            df["route_participation_pct"] = (df["pbp_pass_play_participation_pct_roll3_mean"] * 100).clip(0, 100)
-        elif "pbp_pass_play_participation_pct" in df.columns:
-            df["route_participation_pct"] = (df["pbp_pass_play_participation_pct"] * 100).clip(0, 100)
-        else:
-            df["route_participation_pct"] = (df["snap_share_pct"] * 0.8).clip(0, 100)
-        
-        # Normalize components (use fitted bounds when set to avoid leakage)
-        df["target_share_norm"] = self._percentile_normalize(df["target_share_pct"], position="WR", component_key="target_share_pct")
-        df["air_yards_norm"] = self._percentile_normalize(df["air_yards_share_pct"], position="WR", component_key="air_yards_share_pct")
-        df["snap_share_norm"] = self._percentile_normalize(df["snap_share_pct"], position="WR", component_key="snap_share_pct")
-        df["redzone_targets_norm"] = self._percentile_normalize(df["redzone_targets_pct"], position="WR", component_key="redzone_targets_pct")
-        df["route_part_norm"] = self._percentile_normalize(df["route_participation_pct"], position="WR", component_key="route_participation_pct")
-        
-        # Final utilization score; optional high_value_touch (targets 15+ air yards) when weight > 0
-        score = (
-            df["target_share_norm"] * weights["target_share"] +
-            df["air_yards_norm"] * weights["air_yards_share"] +
-            df["snap_share_norm"] * weights["snap_share"] +
-            df["redzone_targets_norm"] * weights["redzone_targets"] +
-            df["route_part_norm"] * weights["route_participation"]
-        )
-        if weights.get("high_value_touch", 0) > 0 and "high_value_touch_rate" in df.columns:
-            hv_norm = self._percentile_normalize(df["high_value_touch_rate"], position="WR", component_key="high_value_touch_rate")
-            score = score + hv_norm * weights["high_value_touch"]
-        df["utilization_score"] = score.clip(0, 100)
-        
+
+        # Red zone targets as a share of the team's red zone targets. The
+        # old fallbacks were a capped count (redzone_targets / 3 for WR, / 2
+        # for TE: values 0, 33.3, 66.7, 100) or receiving TDs x 15 / x 20.
+        df["redzone_targets_pct"] = df["redzone_target_share_pct"]
+        return df
+
+    def _calculate_wr_utilization(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Calculate WR Utilization Score.
+
+        Components: target share, air yards share, snap share, red zone
+        target share, route participation, high-value touch share, raw
+        targets and a small fantasy points term (UTILIZATION_COMPONENTS).
+        """
+        df = self._receiver_shares(df)
+        df = self._score_from_components(df, "WR")
+
         # Store component values
         df["util_target_share"] = df["target_share_pct"]
         df["util_air_yards_share"] = df["air_yards_share_pct"]
         df["util_snap_share"] = df["snap_share_pct"]
-        
+
         return df
-    
+
     def _calculate_te_utilization(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Calculate TE Utilization Score.
-        
-        Components:
-        - Target share (30%): % of team targets
-        - Snap share (20%): % of team offensive snaps
-        - Red zone targets (25%): Red zone involvement
-        - Air yards share (15%): % of team air yards
-        - Inline rate (10%): Usage as inline blocker vs slot
+
+        Components as for WR. The old `inline_rate_pct`
+        (100 - 10 x snap share / (target share + 1)) is gone: it gave a
+        blocking TE a LOW "inline rate", the reverse of its name, and was
+        really targets per snap, double counting two other components
+        (audit finding 8). Route participation takes its place.
         """
-        weights = self.weights["TE"]
-        
-        # Calculate component metrics
-        df["target_share_pct"] = safe_divide(
-            df["targets"], df.get("sameweek_team_targets", pd.Series(np.nan, index=df.index))
-        ) * 100
-        
-        df["snap_share_pct"] = snap_share_pct(
-            df["snap_count"], df.get("team_snaps", df["snap_count"])
-        )
-        
-        # Red zone targets: use PBP-derived data when available, else TD-based proxy
-        if "redzone_targets" in df.columns and "team_redzone_targets" in df.columns:
-            df["redzone_targets_pct"] = safe_divide(
-                df["redzone_targets"], df["team_redzone_targets"]
-            ).clip(0, 1) * 100
-        elif "redzone_targets" in df.columns:
-            # TEs typically see 1-2 RZ targets/game at most
-            df["redzone_targets_pct"] = (df["redzone_targets"] / 2.0 * 100).clip(0, 100)
-        else:
-            # Fallback: TD-based proxy (documented limitation; TEs are valuable in RZ)
-            df["redzone_targets_pct"] = (df["receiving_tds"] * 20).clip(0, 100)
-        
-        # Air yards share
-        if "air_yards" in df.columns:
-            df["air_yards_share_pct"] = self._air_yards_share_pct(df)
-        else:
-            yards_per_target = safe_divide(df["receiving_yards"], df["targets"])
-            df["air_yards_share_pct"] = df["target_share_pct"] * (yards_per_target / 8)
-        
-        # Inline rate (estimate - higher snap share with lower target share = more blocking)
-        snap_to_target_ratio = safe_divide(df["snap_share_pct"], df["target_share_pct"] + 1)
-        df["inline_rate_pct"] = (100 - snap_to_target_ratio * 10).clip(0, 100)
-        
-        # Normalize components (use fitted bounds when set to avoid leakage)
-        df["target_share_norm"] = self._percentile_normalize(df["target_share_pct"], position="TE", component_key="target_share_pct")
-        df["snap_share_norm"] = self._percentile_normalize(df["snap_share_pct"], position="TE", component_key="snap_share_pct")
-        df["redzone_targets_norm"] = self._percentile_normalize(df["redzone_targets_pct"], position="TE", component_key="redzone_targets_pct")
-        df["air_yards_norm"] = self._percentile_normalize(df["air_yards_share_pct"], position="TE", component_key="air_yards_share_pct")
-        df["inline_rate_norm"] = self._percentile_normalize(df["inline_rate_pct"], position="TE", component_key="inline_rate_pct")
-        
-        # Final utilization score; optional high_value_touch when weight > 0
-        score = (
-            df["target_share_norm"] * weights["target_share"] +
-            df["snap_share_norm"] * weights["snap_share"] +
-            df["redzone_targets_norm"] * weights["redzone_targets"] +
-            df["air_yards_norm"] * weights["air_yards_share"] +
-            df["inline_rate_norm"] * weights["inline_rate"]
-        )
-        if weights.get("high_value_touch", 0) > 0 and "high_value_touch_rate" in df.columns:
-            hv_norm = self._percentile_normalize(df["high_value_touch_rate"], position="TE", component_key="high_value_touch_rate")
-            score = score + hv_norm * weights["high_value_touch"]
-        df["utilization_score"] = score.clip(0, 100)
-        
+        df = self._receiver_shares(df)
+        df = self._score_from_components(df, "TE")
+
         # Store component values
         df["util_target_share"] = df["target_share_pct"]
         df["util_snap_share"] = df["snap_share_pct"]
-        
+
         return df
-    
+
     def _calculate_qb_utilization(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Calculate QB Utilization Score.
-        
+        Legacy QB Utilization Score, used only with include_qb=True /
+        QB_UTILIZATION_ENABLED (see there for why it is off).
+
         Components:
-        - Dropback rate (25%): Pass attempts relative to team plays
-        - Rush attempt share (20%): Designed runs and scrambles
-        - Red zone opportunity (25%): Red zone play involvement
-        - Play volume (30%): Total plays (pass + rush)
+        - Dropback rate: pass attempts / same-week team plays
+        - Rush attempt share: rushes / (rushes + 5)
+        - Red zone opportunity: total TDs x 12
+        - Play volume: (pass + rush attempts) / 50
         """
-        weights = self.weights["QB"]
-        
-        # Calculate component metrics
         total_plays = df["passing_attempts"] + df["rushing_attempts"]
         # Same-week team pass + rush attempts. NOT team_plays, which is the
         # prior week's total from the week - 1 team_stats join: dividing by it
         # put dropback rate above 100% and at 0 for week-1 / post-bye rows.
         team_plays = df.get("sameweek_team_plays", pd.Series(np.nan, index=df.index))
-        
-        df["dropback_rate_pct"] = safe_divide(
+
+        df["dropback_rate_pct"] = (safe_divide(
             df["passing_attempts"], team_plays
-        ) * 100
-        
+        ) * 100).clip(0, 100)
+
         df["rush_share_pct"] = safe_divide(
             df["rushing_attempts"], df["rushing_attempts"] + 5  # Normalize for QBs
         ) * 100
-        
-        # Red zone opportunity (from TDs)
+
         total_tds = df["passing_tds"] + df["rushing_tds"]
         df["redzone_opp_pct"] = (total_tds * 12).clip(0, 100)
-        
-        # Play volume (total plays normalized)
+
         df["play_volume_pct"] = (total_plays / 50 * 100).clip(0, 100)
-        
-        # Normalize components (use fitted bounds when set to avoid leakage)
-        df["dropback_norm"] = self._percentile_normalize(df["dropback_rate_pct"], position="QB", component_key="dropback_rate_pct")
-        df["rush_share_norm"] = self._percentile_normalize(df["rush_share_pct"], position="QB", component_key="rush_share_pct")
-        df["redzone_opp_norm"] = self._percentile_normalize(df["redzone_opp_pct"], position="QB", component_key="redzone_opp_pct")
-        df["play_volume_norm"] = self._percentile_normalize(df["play_volume_pct"], position="QB", component_key="play_volume_pct")
-        
-        # Calculate final utilization score
-        df["utilization_score"] = (
-            df["dropback_norm"] * weights["dropback_rate"] +
-            df["rush_share_norm"] * weights["rush_attempt_share"] +
-            df["redzone_opp_norm"] * weights["redzone_opportunity"] +
-            df["play_volume_norm"] * weights["play_volume"]
-        )
-        
+
+        df = self._score_from_components(df, "QB")
+
         # Store component values
         df["util_dropback_rate"] = df["dropback_rate_pct"]
         df["util_rush_share"] = df["rush_share_pct"]
-        
+
         return df
-    
+
+    # Players whose snap share falls below this fraction of their own recent
+    # median (and whose median is at least EARLY_EXIT_MIN_MEDIAN) are flagged.
+    EARLY_EXIT_RATIO = 0.5
+    EARLY_EXIT_MIN_MEDIAN = 50.0
+
+    def _add_rolling_score_and_flags(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Add the rolling 4-game score and the early-exit flag.
+
+        Both step through a player's games by (season, week) within a season,
+        so week 1 never reaches into last season and a missed week is simply
+        absent rather than read as a game (audit finding 13).
+
+        - utilization_score_roll4: mean score over the player's last four
+          games this season, INCLUDING this week (Fantasy Life's rolling
+          four-week view). Same-week inclusive: like utilization_score it
+          describes the week, so a model may only use it shifted.
+        - utilization_score_roll4_games: how many games went into it (1-4).
+        - early_exit_flag: 1 when this week's snap share is under half the
+          player's median over his previous (up to four) games this season,
+          and that median was at least 50%. The week's score then reflects a
+          partial game (injury, ejection, blowout) rather than a role change.
+        """
+        if df.empty or "utilization_score" not in df.columns:
+            return df
+        keys = [c for c in ("player_id", "season", "week") if c in df.columns]
+        if len(keys) < 3:
+            df["utilization_score_roll4"] = df["utilization_score"]
+            df["utilization_score_roll4_games"] = df["utilization_score"].notna().astype(float)
+            df["early_exit_flag"] = 0
+            return df
+        df = df.copy()
+        order = df.sort_values(keys, kind="mergesort").index
+        s = df.loc[order]
+        grp = s.groupby(["player_id", "season"], sort=False)
+        df.loc[order, "utilization_score_roll4"] = grp["utilization_score"].transform(
+            lambda x: x.rolling(4, min_periods=1).mean()).values
+        df.loc[order, "utilization_score_roll4_games"] = grp["utilization_score"].transform(
+            lambda x: x.rolling(4, min_periods=1).count()).values
+        if "snap_share_pct" in s.columns:
+            prior_med = grp["snap_share_pct"].transform(
+                lambda x: x.shift(1).rolling(4, min_periods=1).median())
+            flag = ((prior_med >= self.EARLY_EXIT_MIN_MEDIAN)
+                    & (s["snap_share_pct"] < self.EARLY_EXIT_RATIO * prior_med))
+            df.loc[order, "early_exit_flag"] = flag.astype(np.int8).values
+        else:
+            df["early_exit_flag"] = 0
+        df["early_exit_flag"] = df["early_exit_flag"].fillna(0).astype(np.int8)
+        return df
+
     # NOTE: safe_divide is imported from src.utils.helpers
     
     def _percentile_normalize(self, series: pd.Series, position: str = None, component_key: str = None) -> pd.Series:
@@ -1089,6 +1288,22 @@ class UtilizationScoreCalculator:
         return position_ranges[(80, 100)]  # Default to highest tier
 
 
+def score_output_cols() -> frozenset:
+    """Columns the score writes whose NaN means "not measured".
+
+    calculate_all_scores leaves these out of its final fillna(0)."""
+    cols = {"utilization_score", "utilization_score_roll4",
+            "redzone_target_share_pct", "inside10_carry_share_pct",
+            "goal_line_share_pct", "high_value_touch_share_pct",
+            "route_participation_pct", "target_volume", "carry_volume",
+            "fantasy_points_term"}
+    for comps in UTILIZATION_COMPONENTS.values():
+        for _, pct, norm in comps:
+            cols.add(pct)
+            cols.add(norm)
+    return frozenset(cols)
+
+
 def calculate_utilization_scores(player_df: pd.DataFrame, 
                                   team_df: pd.DataFrame = None,
                                   weights: Optional[Dict] = None,
@@ -1113,42 +1328,42 @@ def calculate_utilization_scores(player_df: pd.DataFrame,
     return calculator.calculate_all_scores(player_df, team_df)
 
 
+def _weighted_mean_of(result: pd.DataFrame, mask: pd.Series, position: str,
+                      weights: Dict, use_norm: bool) -> pd.Series:
+    pos_weights = dict(DEFAULT_COMPONENT_WEIGHTS.get(position, {}))
+    pos_weights.update(weights.get(position, UTILIZATION_WEIGHTS.get(position, {})) or {})
+    num = pd.Series(0.0, index=result.index)
+    den = pd.Series(0.0, index=result.index)
+    for key, pct_col, norm_col in UTILIZATION_COMPONENTS.get(position, ()):
+        col = norm_col if use_norm else pct_col
+        w = float(pos_weights.get(key, 0.0) or 0.0)
+        if col not in result.columns or w <= 0:
+            continue
+        v = pd.to_numeric(result[col], errors="coerce")
+        num = num + v.fillna(0.0) * w
+        den = den + v.notna().astype(float) * w
+    return (num / den.where(den > 0)).clip(0, 100)
+
+
 def compute_raw_utilization_score(df: pd.DataFrame,
                                    weights: Optional[Dict[str, Dict[str, float]]] = None) -> pd.DataFrame:
     """
-    Compute utilization_score_raw from raw _pct columns (no percentile normalization).
+    Compute utilization_score_raw from raw component columns (no percentile
+    normalization), as a weighted mean over the components present.
 
-    Used for target derivation to decouple targets from normalization parameters.
-    Same weight keys as recalculate_utilization_with_weights but maps to _pct columns.
+    Used for target derivation to decouple targets from normalization
+    parameters. Components come from UTILIZATION_COMPONENTS. Volume columns
+    and the fantasy points term are not on a 0-100 scale, so the raw score
+    is only comparable within a fixed component set.
     """
-    from config.settings import UTILIZATION_WEIGHTS
-
     result = df.copy()
     weights = weights or UTILIZATION_WEIGHTS
-    pct_to_key = {
-        "RB": {"snap_share_pct": "snap_share", "rush_share_pct": "rush_share",
-               "target_share_pct": "target_share", "redzone_share_pct": "redzone_share",
-               "touch_share_pct": "touch_share"},
-        "WR": {"target_share_pct": "target_share", "air_yards_share_pct": "air_yards_share",
-               "snap_share_pct": "snap_share", "redzone_targets_pct": "redzone_targets",
-               "route_participation_pct": "route_participation"},
-        "TE": {"target_share_pct": "target_share", "snap_share_pct": "snap_share",
-               "redzone_targets_pct": "redzone_targets", "air_yards_share_pct": "air_yards_share",
-               "inline_rate_pct": "inline_rate"},
-        "QB": {"dropback_rate_pct": "dropback_rate", "rush_share_pct": "rush_attempt_share",
-               "redzone_opp_pct": "redzone_opportunity", "play_volume_pct": "play_volume"},
-    }
     for position in ["QB", "RB", "WR", "TE"]:
         mask = result["position"] == position
         if not mask.any():
             continue
-        pos_weights = weights.get(position, UTILIZATION_WEIGHTS.get(position, {}))
-        mapping = pct_to_key.get(position, {})
-        score = pd.Series(0.0, index=result.index)
-        for pct_col, key in mapping.items():
-            if pct_col in result.columns and key in pos_weights:
-                score = score + result[pct_col].fillna(0) * pos_weights[key]
-        result.loc[mask, "utilization_score_raw"] = score[mask].clip(0, 100)
+        score = _weighted_mean_of(result, mask, position, weights, use_norm=False)
+        result.loc[mask, "utilization_score_raw"] = score[mask]
     return result
 
 
@@ -1158,31 +1373,11 @@ def recalculate_utilization_with_weights(df: pd.DataFrame,
     Recompute utilization_score from existing _norm columns using new weights.
     Use when components exist but weights were optimized from data.
     """
-    from config.settings import UTILIZATION_WEIGHTS
-    
     result = df.copy()
-    norm_to_key = {
-        "RB": {"snap_share_norm": "snap_share", "rush_share_norm": "rush_share",
-               "target_share_norm": "target_share", "redzone_share_norm": "redzone_share",
-               "touch_share_norm": "touch_share"},
-        "WR": {"target_share_norm": "target_share", "air_yards_norm": "air_yards_share",
-               "snap_share_norm": "snap_share", "redzone_targets_norm": "redzone_targets",
-               "route_part_norm": "route_participation"},
-        "TE": {"target_share_norm": "target_share", "snap_share_norm": "snap_share",
-               "redzone_targets_norm": "redzone_targets", "air_yards_norm": "air_yards_share",
-               "inline_rate_norm": "inline_rate"},
-        "QB": {"dropback_norm": "dropback_rate", "rush_share_norm": "rush_attempt_share",
-               "redzone_opp_norm": "redzone_opportunity", "play_volume_norm": "play_volume"},
-    }
     for position in ["QB", "RB", "WR", "TE"]:
         mask = result["position"] == position
         if not mask.any():
             continue
-        pos_weights = weights.get(position, UTILIZATION_WEIGHTS.get(position, {}))
-        mapping = norm_to_key.get(position, {})
-        score = pd.Series(0.0, index=result.index)
-        for norm_col, key in mapping.items():
-            if norm_col in result.columns and key in pos_weights:
-                score = score + result[norm_col].fillna(0) * pos_weights[key]
-        result.loc[mask, "utilization_score"] = score[mask].clip(0, 100)
+        score = _weighted_mean_of(result, mask, position, weights, use_norm=True)
+        result.loc[mask, "utilization_score"] = score[mask]
     return result

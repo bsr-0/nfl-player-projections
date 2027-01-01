@@ -113,7 +113,10 @@ def test_qb_dropback_rate_uses_same_week_plays():
         _row("qb1", "QB", passing_attempts=40, rushing_attempts=4, team_plays=20),
         _row("rb1", "RB", rushing_attempts=16, team_plays=20),
     ])
-    out = _by_player(_calc().calculate_all_scores(df, pd.DataFrame()))
+    # The QB score is off by default (QB_UTILIZATION_ENABLED); opt in to
+    # check its dropback denominator.
+    calc = UtilizationScoreCalculator(weights=None, position_percentiles=_BOUNDS, include_qb=True)
+    out = _by_player(calc.calculate_all_scores(df, pd.DataFrame()))
     assert out.loc["qb1", "dropback_rate_pct"] == pytest.approx(40 / 60 * 100)
 
 
