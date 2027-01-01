@@ -66,3 +66,19 @@ before combining branches. The **reconstructed holdout** is a primary test.
 It scores real cached player-weeks and adds missing nflverse rows to team totals
 only. Label the source. Never report performance from synthetic fixtures or
 missing data. Write “not evaluated” when real inputs are unavailable.
+
+**When evaluating utilization, actually run the commands from the repo root.**
+Tests and a printed command alone do not establish performance. Use a fresh JSON
+filename, check each exit code, then read the report.
+
+```sh
+python -m pytest -q scripts/eval_utilization.py
+python scripts/eval_utilization.py --db data/nfl_data.db --audit-report utilization-db.json
+python -m json.tool utilization-db.json
+```
+
+If SQLite is unavailable, record that fact. With all eight real nflverse
+files, run the separately labeled reconstruction command in the guide.
+Report `database_checks`, both paired MAE differences and intervals, sample
+sizes, and `decision.failures`. A successful run can still show no improvement.
+Both PPR horizons must pass the [documented rule](scripts/eval_utilization.py).

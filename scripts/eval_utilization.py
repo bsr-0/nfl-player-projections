@@ -27,7 +27,7 @@ Original plan
        before rolling. Check filtered and full-roster features agree.
 
 Primary test with real game data
-    python scripts/eval_utilization.py --nflverse-dir PATH
+    python scripts/eval_utilization.py --nflverse-dir PATH --audit-report reconstructed.json
 
     Supply the eight official stats_player_week_{year}.parquet files for
     2018–25 from https://github.com/nflverse/nflverse-data/releases/tag/stats_player
@@ -41,10 +41,54 @@ Primary test with real game data
     reporting. Source tags and schedule coverage cannot prove authenticity.
 
 Evaluation with the original SQLite database
-    python scripts/eval_utilization.py --db data/nfl_data.db
+    Run these commands from the repo root. Use a fresh report path for
+    every run. Tests alone never count as a completed evaluation.
 
-    Both modes accept --save-model PATH for a new evaluation artifact.
+    python -m pytest -q scripts/eval_utilization.py
+    python scripts/eval_utilization.py --db data/nfl_data.db --audit-report utilization-db.json
+    python -m json.tool utilization-db.json
+
+    Check the evaluation exit code before reading the new file. Require
+    database_checks.status to be "passed" for a full-database result.
+    The audit reads SQLite in read-only mode and reloads evaluation weights
+    in a temporary directory. It checks full-roster target sums, share bounds,
+    filtered views, both rolling paths, training seasons and scoring parity.
+    A reconstructed run skips the full-database checks. Always identify which
+    command ran. Both modes accept --save-model PATH for a new artifact.
     Keep holdout artifacts separate from production models.
+
+Definition of improvement
+    Evaluate RB, WR and TE on identical observed player-weeks. Keep zeros and
+    negative PPR. A missing next calendar week (including a bye) excludes the
+    weekly pair. Four-game pairs require four past games through t and four
+    future appearances within the season. Results are conditional on playing.
+    No dropping a forecast to improve the comparison.
+
+    Compare fitted weights to config.settings.UTILIZATION_WEIGHTS with the
+    same training bounds. Calibrate each independently to future four-game
+    PPG on 2018–21. Use that PPG forecast for next week and its last-four
+    mean for the next four games. The reference is the configured score,
+    distinct from the legacy optimizer and the production projection model.
+
+    BOTH horizons must pass separately on pooled player-week MAE. For each,
+    require a reduction of at least 0.10 PPR points per game vs config and a
+    paired 95% interval entirely below zero for fitted MAE minus config MAE.
+    Require lower MAE than recent PPR as well (last three games or fewer if
+    needed for weekly, last four for four-game, both through t). A position
+    whose MAE delta interval lies entirely above zero blocks a win.
+    An inconclusive result on either horizon means improvement is unproven.
+
+    We borrow the minimum effect and two-way player × season-week bootstrap
+    from src/evaluation/selection_gates.py (10,000 draws, seed 42). Intervals
+    are conditional on fitted models. Overlapping windows can still share
+    shocks across weeks. Position intervals are exploratory. Inspect signed
+    bias (forecast minus actual), RMSE, stability, tier calibration and season
+    splits for tradeoffs. Fantasy Life comparisons are descriptive.
+
+    These seasons have already been inspected. This retrospective rule
+    cannot authorize deployment. Freeze changes and confirm them on unseen
+    games before claiming forward improvement. The production selection
+    procedure in docs/PRODUCTION_SELECTION_RULE.md remains separate.
 
 Integration checklist
     Results on util/fitting cover the component definitions on this branch.
@@ -83,8 +127,10 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -95,6 +141,8 @@ from config import settings
 from src.features import feature_engineering as features
 from src.features.utilization_score import UtilizationScoreCalculator
 from src.features import utilization_weight_optimizer as fitting
+from src.evaluation.selection_gates import MIN_EFFECT, _weight_batches
+from src.utils.models_dir import redirect_models_dir
 
 TRAIN = range(2018, 2022)
 TEST = range(2022, 2026)
@@ -155,7 +203,7 @@ def load_weekly(path):
         """, db)
     _check_sources(data)
     _check_team_coverage(data)
-    return _join_totals(data[data.position.isin(settings.POSITIONS)], path)
+    return _join_totals(data, path)  # Include all positions in the roster audit.
 
 
 def load_reconstructed(directory):
@@ -212,7 +260,7 @@ def metrics(rows, ceiling=None):
     weekly = score.notna() & df.target_1w.notna()
     four = trailing.notna() & future.notna()
     result = dict(stability=score.corr(following) ** 2, week=score.corr(df.target_1w) ** 2,
-                  four=trailing.corr(future) ** 2, n_week=weekly.sum(), n_four=four.sum())
+                  four=trailing.corr(future) ** 2, n_week=int(weekly.sum()), n_four=int(four.sum()))
     if ceiling is not None:
         result["pred_week"] = r2_score(df.target_1w[weekly], score[weekly] * ceiling / 100)
         result["pred_four"] = r2_score(future[four], trailing[four] * ceiling / 100)
@@ -220,6 +268,7 @@ def metrics(rows, ceiling=None):
 
 
 def _fit_holdout(data):
+    data = data[data.position.isin(settings.POSITIONS)]
     train = data[data.season.isin(TRAIN)]
     test = data[data.season.isin(TEST)]
     model = fitting.fit_utilization_model(train)
@@ -227,7 +276,188 @@ def _fit_holdout(data):
     return model, scored
 
 
-def evaluate(data, source):
+SHARES = ["target_share_pct", "rush_share_pct", "air_yards_share_pct"]
+
+
+def _check_lags(engineer, full):
+    """Use the preceding three observations as an independent rolling oracle."""
+    frame = full[PLAYER_WEEK + SHARES].sort_values(PLAYER_WEEK)
+    grouped = frame.groupby("player_id")
+    expected = pd.DataFrame({
+        col: pd.concat([grouped[col].shift(n) for n in (1, 2, 3)], axis=1).mean(axis=1)
+        for col in SHARES
+    })
+    for roll in (engineer._create_causal_rolling_features, engineer._create_rolling_features):
+        result = roll(frame.copy())
+        for col in SHARES:
+            if not np.allclose(result[f"{col}_roll3_mean"], expected[col], equal_nan=True):
+                raise ValueError(f"{roll.__name__} lag mismatch for {col}")
+
+
+def _audit_database(path, data, model, scored):
+    """Replay production feature code against only the supplied DB and a throwaway bundle."""
+    if model["__train_seasons__"] != list(TRAIN):
+        raise ValueError("Unexpected training seasons")
+    engineer = features.FeatureEngineer()
+    with TemporaryDirectory() as tmp, redirect_models_dir(tmp), patch.object(settings, "DB_PATH", path):
+        full = engineer._create_base_features(data)
+        if not (full[SHARES].ge(0) & full[SHARES].le(100)).all().all():
+            raise ValueError("Share outside [0, 100] or missing")
+        teams = full.groupby(["season", "week", "team"])[["targets", "target_share_pct"]].sum()
+        if not np.allclose(teams.target_share_pct, np.where(teams.targets > 0, 100., 0.)):
+            raise ValueError("Full-roster target shares do not sum to 100% on team-weeks with targets")
+        _check_lags(engineer, full)
+
+        artifact = Path(tmp) / "utilization_weights.json"
+        artifact.write_text(json.dumps(model, allow_nan=False))
+        calc = UtilizationScoreCalculator(weights=json.loads(artifact.read_text()))
+        holdout = data[data.season.isin(TEST) & data.position.isin(BENCHMARKS)]
+        reference = full.set_index(PLAYER_WEEK)[SHARES]
+        expected = scored[scored.position.isin(BENCHMARKS)].set_index(PLAYER_WEEK)
+        if not expected.utilization_score.between(0, 100).all():
+            raise ValueError("Invalid utilization score")
+        # Simulate position-filtered serving with frozen weights and bounds.
+        for pos, rows in holdout.groupby("position"):
+            normalized = calc.calculate_all_scores(rows, pd.DataFrame())
+            live = engineer._create_base_features(normalized).set_index(PLAYER_WEEK).sort_index()
+            target = expected[expected.position == pos].sort_index()
+            if not live.index.equals(target.index):
+                raise ValueError(f"{pos} player-weeks differ in serving")
+            if not np.allclose(live[SHARES], reference.loc[live.index]):
+                raise ValueError(f"{pos} filtered shares differ from full roster")
+            if not np.allclose(live.utilization_score, target.utilization_score):
+                raise ValueError(f"{pos} score differs after serving reload")
+    return {"status": "passed", "team_weeks": len(teams), "scored_player_weeks": len(holdout),
+            "checks": ["share_bounds", "target_sums", "filtered_shares", "both_roll3_lags",
+                       "fit_seasons", "reloaded_score_parity"]}
+
+
+def _tier_comparison(rows, calc):
+    """One score at t vs realized PPG over the next four appearances."""
+    valid = fitting.with_ppr_targets(rows).dropna(subset=["target_4w"])
+    pos = rows.position.iloc[0]
+    tiers = valid.utilization_score.map(lambda score: calc.get_utilization_tier(score, pos))
+    return {
+        tier: {"pairs": len(group),
+               "expected_ppg": calc.get_expected_ppg_range(group.utilization_score.iloc[0], pos)["avg"],
+               "observed_ppg": float(group.target_4w.mean() / 4)}
+        for tier, group in valid.groupby(tiers)
+    }
+
+
+def _config_forecasts(data, model):
+    """Hold the components and train-only bounds fixed, calibrate config weights separately."""
+    calc = UtilizationScoreCalculator(weights={**settings.UTILIZATION_WEIGHTS,
+                                               "__bounds__": model["__bounds__"]})
+    train = calc.calculate_all_scores(data[data.season.isin(TRAIN)], pd.DataFrame())
+    test = calc.calculate_all_scores(data[data.season.isin(TEST)], pd.DataFrame())
+    forecasts = []
+    for pos, rows in fitting.with_ppr_targets(train).groupby("position"):
+        table = fitting._calibrate(rows.utilization_score, rows.target_4w / 4)
+        group = test[test.position == pos].set_index(PLAYER_WEEK)
+        ppg = np.interp(group.utilization_score, table["composite"], table["ppg"])
+        forecasts.append(pd.Series(ppg.clip(0), index=group.index))
+    return pd.concat(forecasts)
+
+
+def _pair_forecasts(test, scored, model, config):
+    """Define eligibility from observed outcomes alone. Reject incomplete predictions."""
+    ceilings = {pos: t["ceiling"] for pos, t in model["__calibration__"].items()}
+    candidate = scored.set_index(PLAYER_WEEK)
+    pp = candidate.utilization_score * candidate.position.map(ceilings) / 100
+    rows = fitting.with_ppr_targets(test).set_index(PLAYER_WEEK)
+    for name, forecast in (("candidate", pp), ("config", config)):
+        if not forecast.index.is_unique or not rows.index.equals(forecast.sort_index().index):
+            raise ValueError(f"{name} forecast keys do not match the holdout")
+        if not np.isfinite(forecast).all():
+            raise ValueError(f"Nonfinite {name} forecast")
+        rows[name] = forecast
+    rows = rows.reset_index()
+    player = rows.groupby(["player_id", "season"], sort=False)
+    weekly = rows.assign(actual=rows.target_1w, recent=player.fantasy_points.transform(
+        lambda x: x.rolling(3, min_periods=1).mean()))
+    four = rows.assign(actual=rows.target_4w / 4)
+    for dest, src in (("recent", "fantasy_points"), ("candidate", "candidate"), ("config", "config")):
+        four[dest] = player[src].transform(lambda x: x.rolling(4).mean())
+    return {"week": weekly[weekly.actual.notna()],
+            "four": four[four.actual.notna() & four.recent.notna()]}
+
+
+def _compare_errors(rows, draws=10_000):
+    """Resample players and season-weeks jointly using the repo's selection machinery."""
+    def summarize(group, interval=True):
+        errors = group[["candidate", "config", "recent"]].sub(group.actual, axis=0)
+        if group.empty or not np.isfinite(errors.to_numpy()).all():
+            raise ValueError("Missing paired PPR outcomes or predictions")
+        delta = (errors.candidate.abs() - errors.config.abs()).to_numpy()
+        result = {"pairs": len(group), "mae": errors.abs().mean().to_dict(),
+                  "rmse": np.sqrt((errors ** 2).mean()).to_dict(), "bias": errors.mean().to_dict(),
+                  "mae_delta": float(delta.mean())}
+        if interval:
+            batches = _weight_batches((100 * group.season + group.week).to_numpy(),
+                                      group.player_id.to_numpy(), draws, seed=42, batch=100)
+            samples = np.concatenate([np.einsum("ij,j->i", w, delta) / w.sum(axis=1) for w in batches])
+            if not np.isfinite(samples).all():
+                raise ValueError("Insufficient player-week coverage for uncertainty estimates")
+            result["mae_delta_ci95"] = np.quantile(samples, [.025, .975]).tolist()
+        return result
+
+    return {"pooled": summarize(rows),
+            "by_position": {pos: summarize(rows[rows.position == pos]) for pos in BENCHMARKS},
+            "by_season": {str(year): summarize(group, False) for year, group in rows.groupby("season")}}
+
+
+def _verdict(comparisons):
+    """A win on one horizon cannot offset a loss or uncertainty on the other."""
+    if len(comparisons) != 2:
+        raise ValueError("Both horizons are required")
+    failures = []
+    for label, comparison in zip(("week", "four"), comparisons):
+        pooled = comparison["pooled"]
+        if pooled["mae_delta"] > -MIN_EFFECT:
+            failures.append(f"{label}: gain below {MIN_EFFECT:.2f} points")
+        if pooled["mae_delta_ci95"][1] >= 0:
+            failures.append(f"{label}: paired interval does not establish a gain")
+        if pooled["mae"]["candidate"] >= pooled["mae"]["recent"]:
+            failures.append(f"{label}: did not beat recent PPR")
+        for pos, stats in comparison["by_position"].items():
+            if stats["mae_delta_ci95"][0] > 0:
+                failures.append(f"{label}: {pos} MAE regression")
+    return {"both_improved": not failures, "failures": failures}
+
+
+def _audit(data, scored, model, db_path, source):
+    checks = (_audit_database(db_path, data, model, scored) if db_path else
+              {"status": "not evaluated", "reason": "reconstructed holdout lacks the full database"})
+    cohort = data[data.position.isin(BENCHMARKS)]
+    targets = cohort[cohort.season.isin(TEST)]
+    predictions = scored[scored.position.isin(BENCHMARKS)]
+    pairs = _pair_forecasts(targets, predictions, model, _config_forecasts(cohort, model))
+    comparisons = {key: _compare_errors(rows) for key, rows in pairs.items()}
+    calc = UtilizationScoreCalculator(weights=model)
+    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=settings.PROJECT_ROOT,
+                              text=True, capture_output=True).stdout.strip()
+    return {
+        "source": source, "git_head": revision or "unknown",
+        "scope": "Retrospective utilization comparison only. No production selection.",
+        "train_seasons": model["__train_seasons__"], "test_seasons": list(TEST),
+        "player_weeks": cohort.groupby(["season", "position"]).size().unstack().to_dict("index"),
+        "database_checks": checks,
+        "method": {"delta": "fitted minus separately calibrated config MAE, lower is better",
+                   "rule": "Both horizons must clear the minimum gain and CI upper < 0, beat recent MAE, "
+                           "and have no position with CI lower > 0.",
+                   "bias": "forecast minus actual",
+                   "scope": "Observed games only. Position intervals exploratory. Four-game windows overlap.",
+                   "recent": "last 1-3 PPR for week, last 4 PPR for four, including current game",
+                   "interval": "two-way player and season-week bootstrap, 10000 draws, seed 42",
+                   "minimum_gain_each": MIN_EFFECT, "config_weights": {p: settings.UTILIZATION_WEIGHTS[p] for p in BENCHMARKS},
+                   "fitted_weights": {p: model[p] for p in BENCHMARKS}},
+        "horizons": comparisons, "decision": _verdict([comparisons["week"], comparisons["four"]]),
+        "holdout_tiers": {pos: _tier_comparison(rows, calc) for pos, rows in predictions.groupby("position")},
+    }
+
+
+def evaluate(data, source, *, audit_report=None, db_path=None):
     """Only report complete results, with their source attached."""
     _check_sources(data)
     for pos in BENCHMARKS:
@@ -236,6 +466,7 @@ def evaluate(data, source):
             if weeks.get(year, 0) != settings.regular_season_max_week(year):
                 raise ValueError(f"Incomplete weekly coverage for {pos} in {year}")
     model, scored = _fit_holdout(data)
+    results = {}
     lines = [
         f"Source | {source}",
         "Fit 2018-21 | regular season | R² shown as observed/Fantasy Life",
@@ -247,9 +478,31 @@ def evaluate(data, source):
             m = metrics(subset[subset.position == pos], model["__calibration__"][pos]["ceiling"])
             if not np.isfinite(list(m.values())).all():
                 raise ValueError(f"Undefined metrics for {pos} in {period}")
+            results.setdefault(period, {})[pos] = m
             values = "     ".join(f"{m[k]:.3f}/{b:.2f}" for k, b in zip(("stability", "week", "four"), bench))
             lines.append(f"{period:<10} {pos:<5} {values}       {m['pred_week']:6.3f}  {m['pred_four']:6.3f}"
                          f"    {m['n_week']:4d} / {m['n_four']:4d}")
+    if audit_report:
+        report = _audit(data, scored, model, db_path, source)
+        report["score_metrics"] = results
+        report["fantasy_life_reference"] = {
+            pos: dict(zip(("stability", "week", "four"), values)) for pos, values in BENCHMARKS.items()
+        }
+        text = json.dumps(report, indent=2, allow_nan=False)
+        with audit_report.open("x") as f:
+            f.write(text + "\n")
+        lines.append("Paired MAE | fitted minus calibrated config | negative favors fitted")
+        for key, comparison in report["horizons"].items():
+            stats = comparison["pooled"]
+            lo, hi = stats["mae_delta_ci95"]
+            lines.append(f"{key}  {stats['mae_delta']:+.3f}  95% CI [{lo:+.3f}, {hi:+.3f}]  n={stats['pairs']}")
+        decision = report["decision"]
+        lines.append("Retrospective improvement on both horizons " +
+                     ("supported" if decision["both_improved"] else "not established"))
+        lines.extend(decision["failures"])
+        lines.append(f"Database checks {report['database_checks']['status']} | report {audit_report}")
+    else:
+        lines.append("Descriptive results only. Use --audit-report PATH for paired improvement checks.")
     print("\n".join(lines))
     return model
 
@@ -259,16 +512,20 @@ def main():
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--db", type=Path, default=settings.DB_PATH, help="Full SQLite database")
     inputs.add_argument("--nflverse-dir", type=Path, help="Directory of official weekly Parquet files")
+    parser.add_argument("--audit-report", type=Path, help="Write a new JSON report with paired comparisons")
     parser.add_argument("--save-model", type=Path, help="New JSON file for this split only")
     args = parser.parse_args()
     try:
+        if args.audit_report and args.audit_report.exists():
+            raise ValueError(f"Choose a new report path. {args.audit_report} already exists")
         if args.nflverse_dir:
             data = load_reconstructed(args.nflverse_dir)
             source = "Reconstructed holdout | cached player-weeks, nflverse additions for team totals only"
         else:
             data = load_weekly(args.db)
             source = f"SQLite | {args.db}"
-        model = evaluate(data, source)
+        model = evaluate(data, source, audit_report=args.audit_report,
+                         db_path=None if args.nflverse_dir else args.db)
     except (OSError, ImportError, ValueError, KeyError, sqlite3.Error, pd.errors.DatabaseError) as exc:
         parser.error(f"Not evaluated. {exc}")
     if args.save_model:
@@ -430,8 +687,20 @@ def test_holdout_freezes_model_and_matches_serving(tmp_path, monkeypatch, capsys
         evaluate(weekly.assign(data_source="synthetic"), "fixture")
     with pytest.raises(ValueError, match="coverage"):
         _check_team_coverage(weekly)
-    original, _ = _fit_holdout(weekly)
+    original, scored = _fit_holdout(weekly)
     assert original["__train_seasons__"] == list(TRAIN)
+    # Test the checks directly. The fixture cannot publish an audit report.
+    monkeypatch.setattr(settings, "DB_PATH", tmp_path / "wrong.db")
+    before = path.read_bytes()
+    checks = _audit_database(path, weekly, original, scored)
+    assert checks["scored_player_weeks"] == len(scored)
+    assert path.read_bytes() == before and not settings.DB_PATH.exists()
+    assert not (tmp_path / "utilization_weights.json").exists()
+    with pytest.raises(ValueError, match="score"):
+        _audit_database(path, weekly, original, scored.assign(utilization_score=-1))
+    with pytest.raises(ValueError, match="target shares"):
+        _audit_database(path, weekly.iloc[1:], original, scored)
+    monkeypatch.setattr(settings, "DB_PATH", path)
     weekly.loc[weekly.season.isin(TEST), "fantasy_points"] *= 100
     assert _fit_holdout(weekly)[0] == original
     assert not capsys.readouterr().out
@@ -478,6 +747,7 @@ def test_reporting_policy_and_missing_sources(tmp_path, capsys, monkeypatch):
     guide = capsys.readouterr().out
     assert "Primary test with real game data" in guide
     assert "Synthetic fixtures test code behavior only" in guide
+    assert "--audit-report" in guide
     for flag in ("--db", "--nflverse-dir"):
         model = tmp_path / "model.json"
         monkeypatch.setattr(sys, "argv", ["eval_utilization.py", flag, str(tmp_path / "missing"),
@@ -487,6 +757,66 @@ def test_reporting_policy_and_missing_sources(tmp_path, capsys, monkeypatch):
         result = capsys.readouterr()
         assert status.value.code != 0 and "Not evaluated" in result.err
         assert not result.out and not model.exists()
+
+
+def test_database_audit_requires_full_input(tmp_path, monkeypatch, capsys):
+    import pytest
+    report = tmp_path / "audit.json"
+    for flag in ("--db", "--nflverse-dir"):
+        monkeypatch.setattr(sys, "argv", ["eval_utilization.py", flag, str(tmp_path / "absent"),
+                                         "--audit-report", str(report)])
+        with pytest.raises(SystemExit) as status:
+            main()
+        result = capsys.readouterr()
+        assert status.value.code != 0 and not result.out and not report.exists()
+        assert "Not evaluated" in result.err
+
+
+def test_holdout_tier_comparison_uses_only_complete_future_games():
+    calc = UtilizationScoreCalculator(weights={"__calibration__": {"WR": {
+        "tiers": [{"lower": 0., "tier": "Low", "min": 1., "avg": 4., "max": 8.},
+                  {"lower": 75., "tier": "Elite", "min": 10., "avg": 15., "max": 25.}]}}})
+    rows = pd.DataFrame({"player_id": "a", "season": 2024, "position": "WR",
+                         "week": range(1, 7), "utilization_score": [0, 75, 75, 75, 75, 75],
+                         "fantasy_points": [99, 2, 4, 6, 8, 10]})
+    tiers = _tier_comparison(rows, calc)
+    assert tiers["Low"] == {"pairs": 1, "expected_ppg": 4., "observed_ppg": 5.}
+    assert tiers["Elite"] == {"pairs": 1, "expected_ppg": 15., "observed_ppg": 7.}
+
+
+def test_improvement_requires_both_horizons_and_checks_regressions():
+    sample = pd.DataFrame({"season": 2024, "week": np.tile(range(1, 11), 30),
+                           "player_id": np.repeat(range(30), 10),
+                           "position": np.repeat(list(BENCHMARKS), 100),
+                           "actual": 10., "candidate": 10., "config": 11., "recent": 12.})
+    good = _compare_errors(sample, draws=200)
+    assert good["pooled"]["mae_delta_ci95"] == [-1., -1.]
+    assert _verdict([good, good])["both_improved"]
+    uncertain = {**good, "pooled": {**good["pooled"], "mae_delta_ci95": [-2., .01]}}
+    assert not _verdict([good, uncertain])["both_improved"]
+    for changed in (sample.assign(config=10.05), sample.assign(recent=10.),
+                    sample.assign(config=10.), sample.assign(candidate=12.),
+                    sample.assign(candidate=np.where(sample.position == "TE", 11.5, 10.))):
+        other = _compare_errors(changed, draws=200)
+        assert not _verdict([good, other])["both_improved"]
+        assert not _verdict([other, good])["both_improved"]
+
+
+def test_pairing_rejects_missing_forecasts_and_matches_trailing_windows():
+    import pytest
+    inputs = pd.DataFrame({"season": 2024, "week": range(1, 10), "player_id": "x",
+                           "position": "TE", "fantasy_points": np.arange(9.), "team": "A"})
+    candidate = inputs.assign(utilization_score=np.arange(9.) * 10)
+    model = {"__calibration__": {"TE": {"ceiling": 20.}}}
+    config = inputs.set_index(PLAYER_WEEK).fantasy_points
+    for missing in (config.drop(config.index[0]), config * np.nan):
+        with pytest.raises(ValueError, match="forecast"):
+            _pair_forecasts(inputs, candidate, model, missing)
+    pairs = _pair_forecasts(inputs, candidate.iloc[::-1], model, config)
+    assert len(pairs["week"]) == 8 and len(pairs["four"]) == 2
+    np.testing.assert_allclose(pairs["four"].candidate, [3., 5.])
+    np.testing.assert_allclose(pairs["four"].actual, [5.5, 6.5])
+    np.testing.assert_allclose(pairs["week"].recent, [0, .5, 1, 2, 3, 4, 5, 6])
 
 
 if __name__ == "__main__":
