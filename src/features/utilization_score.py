@@ -349,6 +349,10 @@ def apply_snap_imputation(df: pd.DataFrame,
     return df
 
 
+class StaleUtilizationBoundsError(ValueError):
+    """Persisted bounds were fit on a different component definition."""
+
+
 def save_percentile_bounds(
     position_percentiles: Dict[Tuple[str, str], Tuple[float, float]],
     path: Path,
@@ -357,22 +361,34 @@ def save_percentile_bounds(
     """Persist percentile bounds (train-only) for use at test/serve.
 
     Keys (position, col) -> (lo, hi). Optional metadata (e.g., train seasons)
-    is stored under "__meta__" for leakage auditing.
+    is stored under "__meta__" for leakage auditing. The current
+    component_schema_hash() is always written there too, so a later change to
+    what a component column means invalidates the file instead of silently
+    rescaling the new values with the old ranges.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     out = {_bounds_key_to_str(k): list(v) for k, v in position_percentiles.items()}
-    if metadata:
-        out["__meta__"] = metadata
+    meta = dict(metadata or {})
+    meta["component_schema"] = component_schema_hash()
+    out["__meta__"] = meta
     with open(path, "w") as f:
         json.dump(out, f, indent=2)
 
 
-def load_percentile_bounds(path: Path, return_meta: bool = False):
+def load_percentile_bounds(path: Path, return_meta: bool = False,
+                           require_current_schema: bool = True):
     """Load percentile bounds from file.
 
     Returns dict (position, col) -> (lo, hi). If return_meta=True, returns
     (bounds, metadata).
+
+    Raises StaleUtilizationBoundsError when the file's component_schema is
+    missing or differs from component_schema_hash(): the column names can be
+    the same while their meaning changed (RB redzone_share_pct used to be
+    touchdowns x 10, bounded [0, 20]; the opportunity share reaches 100), and
+    validate_percentile_bounds_meta only ever compared seasons. Retrain to
+    refit. require_current_schema=False reads the file anyway, for audits.
     """
     path = Path(path)
     if not path.exists():
@@ -380,6 +396,13 @@ def load_percentile_bounds(path: Path, return_meta: bool = False):
     with open(path) as f:
         raw = json.load(f)
     meta = raw.get("__meta__", {}) if isinstance(raw, dict) else {}
+    if require_current_schema and meta.get("component_schema") != component_schema_hash():
+        raise StaleUtilizationBoundsError(
+            f"{path} was fit on utilization component schema "
+            f"{meta.get('component_schema')!r}, current is {component_schema_hash()!r}. "
+            "The component definitions changed; retrain to refit the bounds "
+            "before scoring with them."
+        )
     bounds = {
         _bounds_str_to_key(k): (float(v[0]), float(v[1]))
         for k, v in raw.items()
@@ -389,10 +412,15 @@ def load_percentile_bounds(path: Path, return_meta: bool = False):
 
 
 def validate_percentile_bounds_meta(metadata: Dict, expected_train_seasons: Optional[list]) -> bool:
-    """Validate bounds metadata against expected training seasons."""
+    """Validate bounds metadata against expected training seasons and the
+    current component schema."""
+    if metadata and metadata.get("component_schema") not in (None, component_schema_hash()):
+        return False
     if not expected_train_seasons:
         return True
     if not metadata:
+        return False
+    if metadata.get("component_schema") != component_schema_hash():
         return False
     seasons = metadata.get("train_seasons")
     if not isinstance(seasons, list) or not seasons:
@@ -458,15 +486,51 @@ UTILIZATION_COMPONENTS = {
 # small placeholders for the optimizer to refit, not fitted values.
 # goal_line_share is exposed for fitting but carries no default weight: the RB
 # red zone share already counts inside-10 carries.
+#
+# high_value_touch defaults to 0: on 2024 and 2023 player-weeks it lowered
+# stability and next-week fit at every position, and for RBs it is mostly
+# target share again (correlation 0.89). The column is still produced for the
+# optimizer to pick up if a fit wants it.
 DEFAULT_COMPONENT_WEIGHTS = {
     "RB": {"goal_line_share": 0.0, "carry_volume": 0.05, "target_volume": 0.05,
-           "fantasy_points": 0.05, "high_value_touch": 0.05},
+           "fantasy_points": 0.05, "high_value_touch": 0.0},
     "WR": {"route_participation": 0.05, "target_volume": 0.05, "fantasy_points": 0.05,
-           "high_value_touch": 0.05},
+           "high_value_touch": 0.0},
     "TE": {"route_participation": 0.05, "target_volume": 0.05, "fantasy_points": 0.05,
-           "high_value_touch": 0.05},
+           "high_value_touch": 0.0},
     "QB": {},
 }
+
+# Raw components on a 0-100 share scale. compute_raw_utilization_score (the
+# source of the target_util_* labels) uses only these: raw counts and the
+# week's fantasy points are on other scales, and points in the label would
+# make the "utilization" target partly a points target.
+SHARE_COMPONENT_KEYS = frozenset({
+    "snap_share", "rush_share", "target_share", "redzone_share", "touch_share",
+    "high_value_touch", "goal_line_share", "air_yards_share", "redzone_targets",
+    "route_participation", "dropback_rate", "rush_attempt_share",
+    "redzone_opportunity", "play_volume",
+})
+
+# First season a component's input exists. Play-by-play offense_players (the
+# route proxy's source) starts in 2016, so earlier rows score without a route
+# term; fit_percentile_bounds ignores them for that column, and
+# utilization_component_coverage shows how much weight a row was scored on.
+COMPONENT_FIRST_SEASON = {"route_participation_pct": 2016}
+
+# Bump when a component's DEFINITION changes without its column name
+# changing (this is what the persisted bounds are checked against).
+COMPONENT_SCHEMA_VERSION = "2027-01-01-components-v2"
+
+
+def component_schema_hash() -> str:
+    """Short hash of the component registry and its definition version."""
+    import hashlib
+    payload = json.dumps({"version": COMPONENT_SCHEMA_VERSION,
+                          "components": {p: [list(c) for c in comps]
+                                         for p, comps in sorted(UTILIZATION_COMPONENTS.items())}},
+                         sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 # Fantasy Life publishes no QB score: nothing it tested beat fantasy PPG.
 # The legacy QB score here (rushes / (rushes + 5), plays / 50, TDs x 12) has
@@ -493,6 +557,7 @@ def _team_share_pct(player: pd.Series, team: pd.Series) -> pd.Series:
 
 
 _PARTICIPATION_READ_WARNED: set = set()
+_NO_PARTICIPATION_WARNED = False
 
 
 def attach_pass_play_participation(df: pd.DataFrame, raw_dir: Optional[Path] = None) -> pd.DataFrame:
@@ -548,11 +613,24 @@ class UtilizationScoreCalculator:
     def __init__(self, weights: Optional[Dict] = None,
                  position_percentiles: Optional[Dict[Tuple[str, str], Tuple[float, float]]] = None,
                  include_qb: Optional[bool] = None,
-                 attach_participation: bool = True):
+                 attach_participation: bool = False,
+                 require_participation: bool = True):
+        """
+        attach_participation: read data/raw/pbp_participation_* inside the
+            calculator (attach_pass_play_participation). Off by default:
+            whether a parquet engine is installed should not change a score,
+            so participation comes from the caller's frame
+            (get_all_players_for_training joins it as
+            sameweek_player_pass_plays / sameweek_team_pass_plays).
+        require_participation: raise when the frame has participation
+            columns but a whole season from 2016 on has no value for any
+            WR/TE row (see _check_participation).
+        """
         self.weights = weights if weights is not None else UTILIZATION_WEIGHTS
         self.position_percentiles = dict(position_percentiles) if position_percentiles is not None else {}
         self.include_qb = QB_UTILIZATION_ENABLED if include_qb is None else bool(include_qb)
         self.attach_participation = attach_participation
+        self.require_participation = require_participation
 
     def calculate_all_scores(self, player_df: pd.DataFrame,
                              team_df: pd.DataFrame) -> pd.DataFrame:
@@ -579,6 +657,8 @@ class UtilizationScoreCalculator:
         # Team-share inputs used by several positions (red zone, high-value
         # touches, routes, raw volume).
         merged = self._add_opportunity_shares(merged)
+        if self.require_participation:
+            self._check_participation(merged)
 
         # Calculate position-specific utilization scores
         result_dfs = []
@@ -703,15 +783,62 @@ class UtilizationScoreCalculator:
         df["fantasy_points_term"] = col("fantasy_points", fill=False)
         return df
 
+    _ROUTE_SOURCE_COLS = ("routes_run", "sameweek_player_pass_plays", "player_pass_plays",
+                          "pass_play_participation_pct", "pbp_pass_play_participation_pct")
+
+    @classmethod
+    def _check_participation(cls, df: pd.DataFrame) -> None:
+        """Refuse a season that should have route data but has none.
+
+        When the frame carries a participation column (the training/serving
+        query always does), a whole season of WR/TE rows from 2016 on with no
+        value means the pbp_pass_participation table is missing that season.
+        Scoring anyway would quietly drop the route term and rebalance the
+        weights, so the same player-week would score differently once the
+        table is refreshed: raise instead. A single player missing from the
+        table is fine (his route term is NaN).
+
+        A frame with no participation column at all (ad-hoc frames, unit
+        tests) is scored without the route term, with one warning per process
+        and utilization_component_coverage below 1 on those rows.
+        """
+        if "season" not in df.columns or "position" not in df.columns:
+            return
+        first = COMPONENT_FIRST_SEASON["route_participation_pct"]
+        rec = df[df["position"].isin(["WR", "TE"])
+                 & (pd.to_numeric(df["season"], errors="coerce") >= first)]
+        if rec.empty:
+            return
+        if not any(c in df.columns for c in cls._ROUTE_SOURCE_COLS):
+            global _NO_PARTICIPATION_WARNED
+            if not _NO_PARTICIPATION_WARNED:
+                _NO_PARTICIPATION_WARNED = True
+                logger.warning(
+                    "Utilization score: frame has no pass-play participation columns; "
+                    "WR/TE rows from %d on are scored without route participation "
+                    "(get_all_players_for_training supplies them).", first)
+            return
+        have = rec["route_participation_pct"].notna().groupby(rec["season"]).any()
+        missing = sorted(int(x) for x in have.index[~have])
+        if missing:
+            raise ValueError(
+                f"No pass-play participation for any WR/TE row in season(s) {missing}. "
+                "The pbp_pass_participation table is probably missing those seasons; "
+                "refresh it with scripts/refresh_participation.py, or build the "
+                "calculator with require_participation=False to score without a "
+                "route term."
+            )
+
     @staticmethod
     def _route_participation_pct(df: pd.DataFrame) -> pd.Series:
         """Route participation proxy, in [0, 100], for the same week.
 
         Preference order:
           1. routes_run / team_routes (true routes; no loader fills these yet)
-          2. player_pass_plays / team_pass_plays: dropbacks the player was on
-             the field for, from data/raw/pbp_participation_* (see
-             attach_pass_play_participation). Play-by-play cannot separate a
+          2. sameweek_player_pass_plays / sameweek_team_pass_plays (joined by
+             get_all_players_for_training from pbp_pass_participation), or
+             player_pass_plays / team_pass_plays (attach_pass_play_participation):
+             dropbacks the player was on the field for. Play-by-play cannot separate a
              route from a pass-block on plays without a target, so for TEs
              this is an upper bound on routes.
           3. pass_play_participation_pct / pbp_pass_play_participation_pct
@@ -724,8 +851,10 @@ class UtilizationScoreCalculator:
         out = nan.copy()
         if "routes_run" in df.columns and "team_routes" in df.columns:
             out = _team_share_pct(df["routes_run"], df["team_routes"])
-        if "player_pass_plays" in df.columns and "team_pass_plays" in df.columns:
-            out = out.fillna(_team_share_pct(df["player_pass_plays"], df["team_pass_plays"]))
+        for p_col, t_col in (("sameweek_player_pass_plays", "sameweek_team_pass_plays"),
+                             ("player_pass_plays", "team_pass_plays")):
+            if p_col in df.columns and t_col in df.columns:
+                out = out.fillna(_team_share_pct(df[p_col], df[t_col]))
         for frac_col in ("pass_play_participation_pct", "pbp_pass_play_participation_pct"):
             if frac_col in df.columns:
                 out = out.fillna((pd.to_numeric(df[frac_col], errors="coerce") * 100).clip(0, 100))
@@ -773,10 +902,10 @@ class UtilizationScoreCalculator:
     # with `team_rush_attempts` / `team_plays`, which FEATURE_AVAILABILITY
     # classifies as week - 1.
     #
-    # The last four have no SQL column yet (get_all_players_for_training emits
-    # only the first four plus sameweek_team_plays), so they come from the
-    # frame sum, which under-counts on a filtered frame. See
-    # docs/utilization_components.md.
+    # get_all_players_for_training emits all eight (plus sameweek_team_plays)
+    # as sums over the whole player_weekly_stats team-week; the frame sum is
+    # only the fallback for frames built elsewhere, and under-counts when the
+    # frame is filtered.
     SAMEWEEK_TEAM_TOTALS = (
         ("targets", "sameweek_team_targets", "sum"),
         ("receptions", "sameweek_team_receptions", "sum"),
@@ -902,8 +1031,12 @@ class UtilizationScoreCalculator:
         The score is the weighted mean of the components that are measured
         for the row: a missing component (no red zone trips for the team, no
         participation data) drops out and the remaining weights are
-        rescaled, instead of scoring as 0. With every component present this
-        equals the old weighted sum, since the configured weights sum to 1.
+        rescaled, instead of scoring as 0. Weights need not sum to 1 (the
+        defaults for newer components sit on top of configured weights that
+        do); only their ratios matter.
+
+        utilization_component_coverage is the share of the total weight that
+        was measured for the row (1.0 = every weighted component present).
         """
         weights = self._resolve_weights(position)
         num = pd.Series(0.0, index=df.index)
@@ -925,6 +1058,9 @@ class UtilizationScoreCalculator:
             num = num + norm.fillna(0.0) * w
             den = den + present.astype(float) * w
         df["utilization_score"] = (num / den.where(den > 0)).clip(0, 100)
+        total = sum(float(weights.get(k, 0.0) or 0.0) for k, pct, _ in UTILIZATION_COMPONENTS[position]
+                    if pct in df.columns and float(weights.get(k, 0.0) or 0.0) > 0)
+        df["utilization_component_coverage"] = (den / total) if total > 0 else np.nan
         return df
 
     def _calculate_rb_utilization(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -1115,8 +1251,10 @@ class UtilizationScoreCalculator:
         grp = s.groupby(["player_id", "season"], sort=False)
         df.loc[order, "utilization_score_roll4"] = grp["utilization_score"].transform(
             lambda x: x.rolling(4, min_periods=1).mean()).values
-        df.loc[order, "utilization_score_roll4_games"] = grp["utilization_score"].transform(
-            lambda x: x.rolling(4, min_periods=1).count()).values
+        games = grp["utilization_score"].transform(
+            lambda x: x.rolling(4, min_periods=1).count())
+        df.loc[order, "utilization_score_roll4_games"] = games.where(
+            s["utilization_score"].notna()).values
         if "snap_share_pct" in s.columns:
             prior_med = grp["snap_share_pct"].transform(
                 lambda x: x.shift(1).rolling(4, min_periods=1).median())
@@ -1185,7 +1323,14 @@ class UtilizationScoreCalculator:
         for col in component_columns:
             if col not in pos_df.columns:
                 continue
-            s = pos_df[col].dropna()
+            fit_df = pos_df
+            first = COMPONENT_FIRST_SEASON.get(col)
+            if first is not None and "season" in pos_df.columns:
+                # Seasons before the input existed carry NaN for it; keep
+                # them out explicitly so a zero-filled frame can't drag the
+                # lower bound down either.
+                fit_df = pos_df[pd.to_numeric(pos_df["season"], errors="coerce") >= first]
+            s = fit_df[col].dropna()
             if len(s) < 10:
                 continue
             lo, hi = s.quantile(0.01), s.quantile(0.99)
@@ -1293,6 +1438,7 @@ def score_output_cols() -> frozenset:
 
     calculate_all_scores leaves these out of its final fillna(0)."""
     cols = {"utilization_score", "utilization_score_roll4",
+            "utilization_score_roll4_games", "utilization_component_coverage",
             "redzone_target_share_pct", "inside10_carry_share_pct",
             "goal_line_share_pct", "high_value_touch_share_pct",
             "route_participation_pct", "target_volume", "carry_volume",
@@ -1329,12 +1475,14 @@ def calculate_utilization_scores(player_df: pd.DataFrame,
 
 
 def _weighted_mean_of(result: pd.DataFrame, mask: pd.Series, position: str,
-                      weights: Dict, use_norm: bool) -> pd.Series:
+                      weights: Dict, use_norm: bool, shares_only: bool = False) -> pd.Series:
     pos_weights = dict(DEFAULT_COMPONENT_WEIGHTS.get(position, {}))
     pos_weights.update(weights.get(position, UTILIZATION_WEIGHTS.get(position, {})) or {})
     num = pd.Series(0.0, index=result.index)
     den = pd.Series(0.0, index=result.index)
     for key, pct_col, norm_col in UTILIZATION_COMPONENTS.get(position, ()):
+        if shares_only and key not in SHARE_COMPONENT_KEYS:
+            continue
         col = norm_col if use_norm else pct_col
         w = float(pos_weights.get(key, 0.0) or 0.0)
         if col not in result.columns or w <= 0:
@@ -1351,10 +1499,11 @@ def compute_raw_utilization_score(df: pd.DataFrame,
     Compute utilization_score_raw from raw component columns (no percentile
     normalization), as a weighted mean over the components present.
 
-    Used for target derivation to decouple targets from normalization
-    parameters. Components come from UTILIZATION_COMPONENTS. Volume columns
-    and the fantasy points term are not on a 0-100 scale, so the raw score
-    is only comparable within a fixed component set.
+    Used for target derivation (the target_util_* labels) to decouple
+    targets from normalization parameters. Only the 0-100 share components
+    (SHARE_COMPONENT_KEYS) enter: raw carries and targets are on other
+    scales, and the week's fantasy points would make the utilization label
+    partly a points label.
     """
     result = df.copy()
     weights = weights or UTILIZATION_WEIGHTS
@@ -1362,7 +1511,8 @@ def compute_raw_utilization_score(df: pd.DataFrame,
         mask = result["position"] == position
         if not mask.any():
             continue
-        score = _weighted_mean_of(result, mask, position, weights, use_norm=False)
+        score = _weighted_mean_of(result, mask, position, weights, use_norm=False,
+                                  shares_only=True)
         result.loc[mask, "utilization_score_raw"] = score[mask]
     return result
 

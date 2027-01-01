@@ -235,30 +235,35 @@ SCORING_DST = {
 # When goal-line and aDOT/air-yards data are available, set high_value_touch weight and
 # compute high_value_touch_rate (rushes inside 10, targets 15+ air yards) in utilization_score.
 UTILIZATION_WEIGHTS = {
+    # Components and their definitions: src/features/utilization_score.py
+    # UTILIZATION_COMPONENTS and docs/utilization_components.md. Keys missing
+    # here fall back to DEFAULT_COMPONENT_WEIGHTS there; only weight ratios
+    # matter (the score is a weighted mean of the measured components).
     "RB": {
         "snap_share": 0.20,
         "rush_share": 0.25,
         "target_share": 0.20,
-        "redzone_share": 0.20,
+        "redzone_share": 0.20,  # share of team inside-10 carries + red zone targets
         "touch_share": 0.10,  # (carries + receptions) / team touches, Fantasy Life aligned
-        "high_value_touch": 0.05,  # rushes inside 10, high-value target share
+        "high_value_touch": 0.0,  # share of team targets + inside-10 carries; hurt every 2023-24 metric
     },
     "WR": {
         "target_share": 0.30,
         "air_yards_share": 0.25,
         "snap_share": 0.15,
-        "redzone_targets": 0.20,
-        "route_participation": 0.05,
-        "high_value_touch": 0.05,  # targets 15+ air yards
+        "redzone_targets": 0.20,  # share of team red zone targets
+        "route_participation": 0.05,  # dropback participation (pbp_pass_participation)
+        "high_value_touch": 0.0,  # share of team red zone + 15+ air yard targets
     },
     "TE": {
         "target_share": 0.30,
         "snap_share": 0.20,
         "redzone_targets": 0.25,
         "air_yards_share": 0.15,
-        "inline_rate": 0.05,
-        "high_value_touch": 0.05,  # high-value target share
+        "route_participation": 0.05,  # replaced the invented inline_rate
+        "high_value_touch": 0.0,
     },
+    # Used only when utilization_score.QB_UTILIZATION_ENABLED / include_qb.
     "QB": {
         "dropback_rate": 0.25,
         "rush_attempt_share": 0.20,

@@ -18,6 +18,7 @@ from src.features.utilization_score import (
     save_percentile_bounds,
     load_percentile_bounds,
     validate_percentile_bounds_meta,
+    component_columns,
     SNAP_IMPUTATION_FILENAME,
     fit_snap_imputation,
     save_snap_imputation,
@@ -456,8 +457,10 @@ def _fit_utilization_bounds(util_calc, train_data: pd.DataFrame, bounds_path: Pa
     """
     util_calc.position_percentiles = {}
     for pos in POSITIONS:
+        # The score's own registry, not the optimizer's list: every column
+        # the score normalizes needs a bound, or it falls to rank-within-batch.
         util_calc.fit_percentile_bounds(
-            train_data, pos, UTIL_COMPONENTS.get(pos, []), metadata=metadata)
+            train_data, pos, component_columns(pos), metadata=metadata)
     save_percentile_bounds(util_calc.position_percentiles, bounds_path, metadata=metadata)
 
 

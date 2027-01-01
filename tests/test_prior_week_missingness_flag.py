@@ -34,6 +34,12 @@ from src.features.utilization_score import (
     missingness_preserved_cols,
 )
 
+# The committed production bounds were fit before the component rebuild and
+# now refuse to load (StaleUtilizationBoundsError) until a retrain. These
+# tests are about snap/prior-week missingness, not normalization, so they
+# pass a dummy bounds entry instead of auto-loading that file.
+_NO_FILE_BOUNDS = {("ZZ", "unused"): (0.0, 1.0)}
+
 
 @pytest.fixture(autouse=True)
 def _isolate_other_flags(monkeypatch):
@@ -158,7 +164,7 @@ def _week1_frame() -> pd.DataFrame:
 
 def test_week1_nan_survives_the_blanket_fill(flag):
     flag(True)
-    out = UtilizationScoreCalculator(weights=None).calculate_all_scores(
+    out = UtilizationScoreCalculator(weights=None, position_percentiles=_NO_FILE_BOUNDS).calculate_all_scores(
         _week1_frame(), pd.DataFrame())
 
     for col in ("opp_fpts_allowed", "team_pace_sec_per_play", "team_plays"):
@@ -173,7 +179,7 @@ def test_week1_nan_survives_the_blanket_fill(flag):
 def test_week1_zero_fill_is_what_we_prevented(flag):
     """Non-vacuous: with the flag off, the zeros come back."""
     flag(False)
-    out = UtilizationScoreCalculator(weights=None).calculate_all_scores(
+    out = UtilizationScoreCalculator(weights=None, position_percentiles=_NO_FILE_BOUNDS).calculate_all_scores(
         _week1_frame(), pd.DataFrame())
 
     filled = [c for c in ("opp_fpts_allowed", "team_pace_sec_per_play")

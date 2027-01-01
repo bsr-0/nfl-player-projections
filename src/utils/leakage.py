@@ -10,6 +10,7 @@ This module provides:
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import Iterable, List, Optional, Sequence, Tuple
 import re
 
@@ -89,6 +90,31 @@ def _is_safe_schedule_feature(col: str) -> bool:
     return any(col_l.startswith(p) for p in SAFE_SCHEDULE_PREFIXES)
 
 
+_UTILIZATION_EXTRA_OUTPUTS = frozenset({
+    "utilization_score_roll4", "utilization_score_roll4_games", "early_exit_flag",
+    "utilization_component_coverage",
+})
+
+
+@lru_cache(maxsize=1)
+def _utilization_output_cols() -> frozenset:
+    """Same-week columns written by UtilizationScoreCalculator, lower-cased.
+
+    `utilization_score` itself is left to the ban_utilization_score switch.
+    Imported lazily so this module stays import-light.
+    """
+    try:
+        from src.features.utilization_score import score_output_cols
+        cols = set(score_output_cols())
+    except Exception:  # pragma: no cover - keeps the guard usable on its own
+        logger.warning("Could not import utilization score outputs; "
+                       "blocking only the fixed list.")
+        cols = set()
+    cols |= _UTILIZATION_EXTRA_OUTPUTS
+    cols.discard("utilization_score")
+    return frozenset(c.lower() for c in cols)
+
+
 def is_leakage_feature(col: str, *, ban_utilization_score: bool = True) -> bool:
     """Return True if a column name indicates leakage risk.
 
@@ -114,6 +140,14 @@ def is_leakage_feature(col: str, *, ban_utilization_score: bool = True) -> bool:
 
     # Raw utilization score is only used for target derivation, never as a feature.
     if col_l == "utilization_score_raw":
+        return True
+
+    # The utilization score's own same-week outputs: every component (shares,
+    # raw volume, the fantasy points term -- a straight copy of this week's
+    # fantasy_points), their _norm columns, the rolling 4-game score (which
+    # includes this week) and the early-exit flag. Model features must use
+    # them shifted (e.g. *_roll3_mean built with shift(1)), never raw.
+    if col_l in _utilization_output_cols():
         return True
 
     # Same-week team totals (sameweek_team_targets, ...): denominators for the

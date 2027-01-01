@@ -29,7 +29,6 @@ _BOUNDS = {("ZZ", "unused"): (0.0, 1.0)}
 
 
 def _calc(**kw):
-    kw.setdefault("attach_participation", False)
     return UtilizationScoreCalculator(weights=None, position_percentiles=_BOUNDS, **kw)
 
 
@@ -289,3 +288,182 @@ def test_participation_cache_merge_logic(tmp_path, monkeypatch):
     assert out.loc["te1", "route_participation_pct"] == pytest.approx(20 / 44 * 100)
     assert np.isnan(out.loc["wr9", "route_participation_pct"])
     assert len(out) == 3
+
+
+# --- review fixes ---------------------------------------------------------
+
+def _seed_db(tmp_path, participation=True):
+    import sqlite3
+    from src.utils.database import DatabaseManager
+
+    db = DatabaseManager(tmp_path / "t.db")
+    weekly = []
+    for week in (1, 2, 3, 4):
+        weekly += [
+            dict(player_id="p_wr", season=2024, week=week, team="KC", targets=8, receptions=5,
+                 air_yards=90.0, rushing_attempts=0, passing_attempts=0, redzone_targets=2,
+                 rush_inside_10=0, goal_line_touches=1, targets_15_plus=2),
+            dict(player_id="p_rb", season=2024, week=week, team="KC", targets=2, receptions=2,
+                 air_yards=-4.0, rushing_attempts=15, passing_attempts=0, redzone_targets=1,
+                 rush_inside_10=3, goal_line_touches=2, targets_15_plus=0),
+        ]
+    # A one-game player: dropped by min_games=4, but his red zone work
+    # still belongs in the team totals.
+    weekly.append(dict(player_id="p_fb", season=2024, week=2, team="KC", targets=1, receptions=1,
+                       air_yards=2.0, rushing_attempts=3, passing_attempts=0, redzone_targets=1,
+                       rush_inside_10=1, goal_line_touches=1, targets_15_plus=1))
+    with sqlite3.connect(db.db_path) as conn:
+        pd.DataFrame([dict(player_id="p_wr", name="W R", position="WR"),
+                      dict(player_id="p_rb", name="R B", position="RB"),
+                      dict(player_id="p_fb", name="F B", position="RB")]
+                     ).to_sql("players", conn, if_exists="append", index=False)
+        pd.DataFrame(weekly).to_sql("player_weekly_stats", conn, if_exists="append", index=False)
+        if participation:
+            pd.DataFrame([dict(player_id="p_wr", team="KC", season=2024, week=w,
+                               team_pass_plays=32, player_pass_plays=24,
+                               pass_play_participation_pct=0.75) for w in (1, 2, 3, 4)]
+                         ).to_sql("pbp_pass_participation", conn, if_exists="append", index=False)
+    return db
+
+
+def test_training_query_emits_full_roster_red_zone_totals_and_participation(tmp_path):
+    db = _seed_db(tmp_path)
+    out = db.get_all_players_for_training(min_games=4)
+    assert set(out["player_id"]) == {"p_wr", "p_rb"}
+    wk2 = out[out["week"] == 2].iloc[0]
+    # The one-game fullback is in the SQL totals though not in the frame.
+    assert wk2["sameweek_team_redzone_targets"] == 4
+    assert wk2["sameweek_team_rush_inside_10"] == 4
+    assert wk2["sameweek_team_goal_line_touches"] == 4
+    assert wk2["sameweek_team_targets_15_plus"] == 3
+
+    scored = _calc().calculate_all_scores(out, pd.DataFrame()).set_index(["player_id", "week"])
+    # Against the full roster, not the filtered frame's own sum (which would
+    # read 2 of 3 = 66.7% in week 2).
+    assert scored.loc[("p_wr", 2), "redzone_targets_pct"] == pytest.approx(50.0)
+    assert scored.loc[("p_rb", 2), "redzone_share_pct"] == pytest.approx((3 + 1) / (4 + 4) * 100)
+    assert scored.loc[("p_wr", 2), "route_participation_pct"] == pytest.approx(75.0)
+
+
+def test_season_with_empty_participation_table_is_refused(tmp_path):
+    out = _seed_db(tmp_path, participation=False).get_all_players_for_training(min_games=4)
+    with pytest.raises(ValueError, match="participation"):
+        _calc().calculate_all_scores(out, pd.DataFrame())
+    # Explicit opt-out scores without the route term.
+    scored = _calc(require_participation=False).calculate_all_scores(out, pd.DataFrame())
+    wr = scored[scored["player_id"] == "p_wr"]
+    assert wr["route_participation_pct"].isna().all()
+    assert (wr["utilization_component_coverage"] < 1).all()
+
+
+def test_calculator_does_not_read_parquet_by_default(monkeypatch):
+    # Whether a parquet engine is installed must not change a score. (A
+    # raising stub would be swallowed by the old reader's try/except, so
+    # count calls instead.)
+    calls = []
+    monkeypatch.setattr(us.pd, "read_parquet", lambda *a, **k: calls.append(a) or pd.DataFrame())
+    UtilizationScoreCalculator(weights=None, position_percentiles=_BOUNDS).calculate_all_scores(
+        pd.DataFrame([_row("wr1", "WR", targets=9), _row("wr2", "WR", targets=4)]), pd.DataFrame())
+    assert calls == []
+
+
+@pytest.mark.parametrize("col", [
+    "fantasy_points_term", "fantasy_points_norm", "utilization_score_roll4",
+    "utilization_score_roll4_games", "early_exit_flag", "target_volume", "carry_volume",
+    "redzone_target_share_pct", "route_participation_pct", "high_value_touch_share_pct",
+    "utilization_component_coverage", "sameweek_team_redzone_targets",
+    "sameweek_player_pass_plays", "sameweek_team_pass_plays",
+])
+def test_score_outputs_are_blocked_as_model_inputs(col):
+    from src.utils.leakage import filter_feature_columns, is_leakage_feature
+    assert is_leakage_feature(col)
+    assert filter_feature_columns([col, "targets_roll3_mean"]) == ["targets_roll3_mean"]
+
+
+def test_every_score_output_is_blocked_as_a_model_input():
+    from src.utils.leakage import is_leakage_feature
+    leaks = [c for c in us.score_output_cols() if c != "utilization_score" and not is_leakage_feature(c)]
+    assert leaks == []
+    # Shifted rollings built from them stay usable.
+    assert not is_leakage_feature("target_share_pct_roll3_mean")
+
+
+def test_stale_bounds_file_is_refused(tmp_path):
+    path = tmp_path / "bounds.json"
+    import json
+    # Same column names as today, fit on the old definitions, no schema hash.
+    json.dump({"RB|redzone_share_pct": [0.0, 20.0],
+               "__meta__": {"train_seasons": [2023]}}, open(path, "w"))
+    with pytest.raises(us.StaleUtilizationBoundsError):
+        us.load_percentile_bounds(path)
+    assert not us.validate_percentile_bounds_meta({"train_seasons": [2023]}, [2023])
+    # A file written now carries the hash and loads.
+    us.save_percentile_bounds({("RB", "redzone_share_pct"): (0.0, 75.0)}, path,
+                              metadata={"train_seasons": [2023]})
+    bounds, meta = us.load_percentile_bounds(path, return_meta=True)
+    assert bounds[("RB", "redzone_share_pct")] == (0.0, 75.0)
+    assert us.validate_percentile_bounds_meta(meta, [2023])
+
+
+def test_score_with_fitted_bounds():
+    # Fit bounds on a training frame, then score another week with them: the
+    # path training and serving use, never exercised by a dummy-bounds test.
+    rng = np.random.default_rng(3)
+
+    def frame(week):
+        rows = []
+        for i in range(12):
+            rows.append(_row(f"wr{i}", "WR", week=week, targets=int(rng.integers(1, 12)),
+                             air_yards=float(rng.integers(10, 150)), redzone_targets=int(rng.integers(0, 3)),
+                             targets_15_plus=int(rng.integers(0, 3)), snap_count=int(rng.integers(20, 60)),
+                             player_pass_plays=int(rng.integers(10, 40)), team_pass_plays=40,
+                             fantasy_points=float(rng.uniform(0, 25))))
+        return rows
+
+    calc = UtilizationScoreCalculator(weights=None, position_percentiles={})
+    calc._ensure_bounds_loaded = lambda: None
+    train = calc.calculate_all_scores(pd.DataFrame(frame(1)), pd.DataFrame())
+    calc.fit_percentile_bounds(train, "WR", us.component_columns("WR"))
+    assert ("WR", "route_participation_pct") in calc.position_percentiles
+    test = calc.calculate_all_scores(pd.DataFrame(frame(2)), pd.DataFrame())
+    lo, hi = calc.position_percentiles[("WR", "target_share_pct")]
+    expect = ((test["target_share_pct"] - lo) / (hi - lo) * 100).clip(0, 100)
+    pd.testing.assert_series_equal(test["target_share_norm"], expect, check_names=False)
+    assert test["utilization_score"].between(0, 100).all()
+
+
+def test_route_bounds_ignore_seasons_before_participation_exists():
+    calc = _calc()
+    rows = [dict(position="WR", season=2012, route_participation_pct=0.0) for _ in range(30)]
+    rows += [dict(position="WR", season=2020, route_participation_pct=float(v))
+             for v in np.linspace(40, 100, 30)]
+    calc.fit_percentile_bounds(pd.DataFrame(rows), "WR", ["route_participation_pct"])
+    lo, _ = calc.position_percentiles[("WR", "route_participation_pct")]
+    assert lo >= 40
+
+
+def test_utilization_label_excludes_points_and_raw_counts():
+    df = pd.DataFrame([
+        dict(position="RB", snap_share_pct=60.0, rush_share_pct=50.0, target_share_pct=10.0,
+             redzone_share_pct=40.0, touch_share_pct=45.0, carry_volume=20, target_volume=4,
+             fantasy_points_term=30.0),
+        dict(position="RB", snap_share_pct=60.0, rush_share_pct=50.0, target_share_pct=10.0,
+             redzone_share_pct=40.0, touch_share_pct=45.0, carry_volume=20, target_volume=4,
+             fantasy_points_term=2.0),
+    ])
+    raw = us.compute_raw_utilization_score(df)["utilization_score_raw"]
+    # Same usage, very different points: same utilization label.
+    assert raw.iloc[0] == pytest.approx(raw.iloc[1])
+
+
+def test_high_value_touch_carries_no_default_weight():
+    from config.settings import UTILIZATION_WEIGHTS
+    for pos in ("RB", "WR", "TE"):
+        w = UtilizationScoreCalculator(weights=UTILIZATION_WEIGHTS)._resolve_weights(pos)
+        assert w["high_value_touch"] == 0
+
+
+def test_qb_rolling_game_count_is_missing_not_zero():
+    out = _by_player(_score([_row("qb1", "QB", passing_attempts=30), _row("wr1", "WR", targets=5)]))
+    assert np.isnan(out.loc["qb1", "utilization_score_roll4_games"])
+    assert out.loc["wr1", "utilization_score_roll4_games"] == 1

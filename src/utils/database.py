@@ -2406,6 +2406,14 @@ class DatabaseManager:
                    sw.sameweek_team_targets, sw.sameweek_team_receptions,
                    sw.sameweek_team_rush_attempts, sw.sameweek_team_air_yards,
                    sw.sameweek_team_plays,
+                   sw.sameweek_team_redzone_targets, sw.sameweek_team_rush_inside_10,
+                   sw.sameweek_team_goal_line_touches, sw.sameweek_team_targets_15_plus,
+                   -- Same-week dropback participation (route proxy for the
+                   -- utilization score), joined here so every caller scores
+                   -- with the same data rather than whatever parquet the
+                   -- machine can read. sameweek_ prefix: same-week outcome,
+                   -- blocked as a model input.
+                   ppp.sameweek_player_pass_plays, ppp.sameweek_team_pass_plays,
                    tds.fantasy_points_allowed_qb, tds.fantasy_points_allowed_rb,
                    tds.fantasy_points_allowed_wr, tds.fantasy_points_allowed_te,
                    tds.week as opp_defense_week,
@@ -2458,10 +2466,22 @@ class DatabaseManager:
                        SUM(receptions) AS sameweek_team_receptions,
                        SUM(rushing_attempts) AS sameweek_team_rush_attempts,
                        SUM(air_yards) AS sameweek_team_air_yards,
-                       SUM(passing_attempts) + SUM(rushing_attempts) AS sameweek_team_plays
+                       SUM(passing_attempts) + SUM(rushing_attempts) AS sameweek_team_plays,
+                       SUM(redzone_targets) AS sameweek_team_redzone_targets,
+                       SUM(rush_inside_10) AS sameweek_team_rush_inside_10,
+                       SUM(goal_line_touches) AS sameweek_team_goal_line_touches,
+                       SUM(targets_15_plus) AS sameweek_team_targets_15_plus
                 FROM player_weekly_stats
                 GROUP BY team, season, week
             ) sw ON pws.team = sw.team AND pws.season = sw.season AND pws.week = sw.week
+            LEFT JOIN (
+                SELECT player_id, season, week,
+                       SUM(player_pass_plays) AS sameweek_player_pass_plays,
+                       MAX(team_pass_plays) AS sameweek_team_pass_plays
+                FROM pbp_pass_participation
+                GROUP BY player_id, season, week
+            ) ppp ON pws.player_id = ppp.player_id AND pws.season = ppp.season
+                AND pws.week = ppp.week
             LEFT JOIN team_defense_stats tds ON pws.opponent = tds.team
                 AND tds.season = pws.season AND tds.week = pws.week - 1
                 AND tds.week >= 1

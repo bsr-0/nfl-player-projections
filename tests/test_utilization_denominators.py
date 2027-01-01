@@ -225,6 +225,12 @@ def test_training_query_emits_sameweek_totals_over_the_whole_table(tmp_path):
             dict(player_id="p_fb", name="F B", position="RB"),
         ]).to_sql("players", conn, if_exists="append", index=False)
         pd.DataFrame(weekly).to_sql("player_weekly_stats", conn, if_exists="append", index=False)
+        # The score refuses a season with WR rows but an empty participation
+        # table; give the WR its dropbacks.
+        pd.DataFrame([dict(player_id="p_wr", team="KC", season=2024, week=w,
+                           team_pass_plays=30, player_pass_plays=27,
+                           pass_play_participation_pct=0.9) for w in (1, 2, 3, 4)]
+                     ).to_sql("pbp_pass_participation", conn, if_exists="append", index=False)
 
     out = db.get_all_players_for_training(min_games=4)
     assert set(out["player_id"]) == {"p_wr", "p_rb"}

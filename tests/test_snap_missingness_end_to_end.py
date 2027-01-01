@@ -26,6 +26,12 @@ from src.features.utilization_score import (
 )
 from src.features.feature_engineering import FeatureEngineer
 
+# The committed production bounds were fit before the component rebuild and
+# now refuse to load (StaleUtilizationBoundsError) until a retrain. These
+# tests are about snap/prior-week missingness, not normalization, so they
+# pass a dummy bounds entry instead of auto-loading that file.
+_NO_FILE_BOUNDS = {("ZZ", "unused"): (0.0, 1.0)}
+
 
 KNOWN, UNKNOWN = "known_player", "unknown_player"
 
@@ -67,7 +73,7 @@ def _raw_frame():
 
 
 def _through_utilization(df):
-    return UtilizationScoreCalculator().calculate_all_scores(df.copy(), pd.DataFrame())
+    return UtilizationScoreCalculator(position_percentiles=_NO_FILE_BOUNDS).calculate_all_scores(df.copy(), pd.DataFrame())
 
 
 def _through_feature_engineering(df):
@@ -192,7 +198,7 @@ def test_real_create_features_preserves_snap_missingness():
             })
     raw = pd.concat([raw, pd.DataFrame(extra)], ignore_index=True)
 
-    scored = UtilizationScoreCalculator().calculate_all_scores(raw, pd.DataFrame())
+    scored = UtilizationScoreCalculator(position_percentiles=_NO_FILE_BOUNDS).calculate_all_scores(raw, pd.DataFrame())
     assert scored["snap_share_pct"].isna().any(), (
         "utilization stage already destroyed the missingness"
     )
@@ -214,7 +220,7 @@ def test_real_pipeline_then_artifact_yields_the_persisted_value(tmp_path):
     from src.features.utilization_score import UtilizationScoreCalculator
 
     raw = _raw_frame()
-    scored = UtilizationScoreCalculator().calculate_all_scores(raw, pd.DataFrame())
+    scored = UtilizationScoreCalculator(position_percentiles=_NO_FILE_BOUNDS).calculate_all_scores(raw, pd.DataFrame())
     built = FeatureEngineer().create_features(scored, include_target=False)
 
     known_rows = built[built[SNAP_ROLL3_COL].notna()]
