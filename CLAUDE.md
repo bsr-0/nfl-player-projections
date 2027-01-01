@@ -56,3 +56,13 @@
    Open .......... none
 
 ```
+
+## Utilization score
+
+Read the [original five-step plan and evaluation guide](scripts/eval_utilization.py)
+or run `python scripts/eval_utilization.py --help`. Check the
+[component spec](https://github.com/bsr-0/nfl-player-projections/blob/util/components/docs/utilization_components.md)
+before combining branches. The **reconstructed holdout** is a primary test.
+It scores real cached player-weeks and adds missing nflverse rows to team totals
+only. Label the source. Never report performance from synthetic fixtures or
+missing data. Write “not evaluated” when real inputs are unavailable.
